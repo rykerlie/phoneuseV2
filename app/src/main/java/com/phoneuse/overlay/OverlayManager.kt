@@ -73,9 +73,11 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
     private var blocker: View? = null
     private var border: ComposeView? = null
     private var dock: ComposeView? = null
+    private var restoreBubble: ComposeView? = null
     private var blockerParams: WindowManager.LayoutParams? = null
     private var borderParams: WindowManager.LayoutParams? = null
     private var dockParams: WindowManager.LayoutParams? = null
+    private var restoreBubbleParams: WindowManager.LayoutParams? = null
     private var dockFitInsets = 0
 
     @Volatile
@@ -90,6 +92,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
     private var passDepth = 0
     private var dockHideDepth = 0
     private var captureDepth = 0
+    private var panelCollapsed = false
 
     /** While the voice sheet is up for the dock's 🎤: the dock hides and touches pass to it. */
     private var voiceRequest: Int? = null
@@ -166,6 +169,7 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
                 focusClears = clears,
                 onStop = { onStop() },
                 onToggleSeeThrough = { toggleSeeThrough() },
+                onCollapse = { setPanelCollapsed(true) },
                 onSubmit = { card ->
                     shown && !closing && card == state.value.card && draft.submit { text ->
                         submitDockText(card, text, onCardResult, onSteer)
@@ -184,6 +188,22 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         dock = dockView
         dockParams = dp
         dockFitInsets = dp.fitInsetsTypes
+
+        // Keep a small, translucent restore target above the touch blocker while the panel is collapsed.
+        val bubble = composeView { RestoreBubble { setPanelCollapsed(false) } }
+        val bubbleParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.END or Gravity.BOTTOM
+            title = "PhoneUse restore bubble"
+        }
+        wm.addView(bubble, bubbleParams)
+        restoreBubble = bubble
+        restoreBubbleParams = bubbleParams
         dockView.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
             if (r - l != oldR - oldL || b - t != oldB - oldT) positionHandoff()
         }
@@ -196,7 +216,10 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         if (!shown) return@onMain
         shown = false
         displayManager.unregisterDisplayListener(displayListener)
-        for (v in listOfNotNull(dock, border, blocker)) runCatching { wm.removeView(v) }
+        for (v in listOfNotNull(restoreBubble, dock, border, blocker)) runCatching { wm.removeView(v) }
+        restoreBubble = null
+        restoreBubbleParams = null
+        panelCollapsed = false
         dock = null
         border = null
         blocker = null
@@ -270,6 +293,12 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         state.update { it.copy(seeThrough = !it.seeThrough) }
     }
 
+    private fun setPanelCollapsed(collapsed: Boolean) = onMain {
+        if (!shown || panelCollapsed == collapsed) return@onMain
+        panelCollapsed = collapsed
+        applyState()
+    }
+
     override fun setBlocking(enabled: Boolean) = onMain {
         blocking = enabled
         applyState()
@@ -311,8 +340,9 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
                 entered = true
                 applyState()
             }
-            // The dock and glow must be gone from the screen, not just marked hidden: wait for their next frame.
-            awaitFramesCommitted(listOfNotNull(dock, border))
+            // Remove panel, restore bubble and glow pixels before capture; alpha alone is asynchronous, so wait for
+            // their committed frames. Also make the bubble non-touchable in applyState while captureDepth is set.
+            awaitFramesCommitted(listOfNotNull(dock, restoreBubble, border))
             delay(APPLY_DELAY_MS)
             return block()
         } finally {
@@ -332,8 +362,8 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
      */
     private suspend fun awaitBlockerApplied(alsoDock: Boolean = false) {
         // A tap under the dock (a bottom bar's Delete, a camera shutter) also waits for the dock to stop taking
-        // touches; waiting for the blocker alone let the gesture land on the dock and vanish while reporting OK.
-        awaitFramesCommitted(listOfNotNull(blocker, dock.takeIf { alsoDock }))
+        // touches; the restore bubble must likewise stop intercepting agent gestures before they are dispatched.
+        awaitFramesCommitted(listOfNotNull(blocker, dock.takeIf { alsoDock }, restoreBubble))
         delay(APPLY_DELAY_MS)
     }
 
@@ -504,10 +534,17 @@ class OverlayManager(private val service: PhoneUseAccessibilityService) : Overla
         dock?.let { v ->
             val p = dockParams ?: return@let
             p.flags = withFlag(p.flags, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, !inputFocusable)
-            val dockHidden = dockHideDepth > 0 || listening
+            val dockHidden = dockHideDepth > 0 || listening || panelCollapsed
             p.flags = withFlag(p.flags, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, dockHidden)
             // Hidden by alpha, not visibility, like the border: it keeps drawing, so its frame commit comes promptly.
             v.alpha = if (captureDepth > 0 || dockHidden) 0f else 1f
+            update(v, p)
+        }
+        val bubbleVisible = panelCollapsed && captureDepth == 0 && !listening
+        restoreBubble?.let { v ->
+            val p = restoreBubbleParams ?: return@let
+            p.flags = withFlag(p.flags, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, !bubbleVisible || passDepth > 0)
+            v.alpha = if (bubbleVisible) 1f else 0f
             update(v, p)
         }
     }
