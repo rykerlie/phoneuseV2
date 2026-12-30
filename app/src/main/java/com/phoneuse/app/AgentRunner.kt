@@ -38,6 +38,8 @@ import com.phoneuse.chat.HistoryBuilder
 import com.phoneuse.chat.ImageBudget
 import com.phoneuse.chat.MessageRole
 import com.phoneuse.chat.StepLog
+import com.phoneuse.chat.DeveloperDiagnostic
+import com.phoneuse.chat.DiagnosticKind
 import com.phoneuse.files.AndroidExifReader
 import com.phoneuse.files.AttachmentStore
 import com.phoneuse.files.FileTools
@@ -155,16 +157,61 @@ class AgentRunner(
 
     private val _streamingText = MutableStateFlow("")
 
-    // The current turn's text as received; [streamingText] shows it without citation marks.
+    // The current turn's text as received; [streamingText] keeps all user-facing deltas for this run visible.
     private var rawStream = ""
+    private var streamBase = ""
 
-    /** The current model turn's reply text while it streams; empty between turns and once the reply is saved. */
+    /** User-facing streamed model text accumulated across all turns in the active run; empty after it is saved. */
     val streamingText: StateFlow<String> = _streamingText.asStateFlow()
 
     private val _liveSteps = MutableStateFlow<List<StepLog>>(emptyList())
 
     /** The current run's step lines so far; cleared together with [streamingText] once the reply is saved. */
     val liveSteps: StateFlow<List<StepLog>> = _liveSteps.asStateFlow()
+
+    private val _diagnostics = MutableStateFlow<List<DeveloperDiagnostic>>(emptyList())
+    private var streamingDiagnosticIndex: Int? = null
+
+    /** Developer-only trace, kept in memory only and never added to chat history or model context. */
+    val diagnostics: StateFlow<List<DeveloperDiagnostic>> = _diagnostics.asStateFlow()
+
+    private fun publishDiagnostic(
+        summary: String,
+        verbatim: String? = null,
+        kind: DiagnosticKind = DiagnosticKind.METRICS,
+    ) {
+        _diagnostics.value = _diagnostics.value + DeveloperDiagnostic(summary, verbatim, kind)
+    }
+
+    private fun appendModelTextChunk(chunk: String) {
+        val entries = _diagnostics.value.toMutableList()
+        val index = streamingDiagnosticIndex
+        if (index != null && index in entries.indices) {
+            val previous = entries[index]
+            entries[index] = previous.copy(verbatim = (previous.verbatim ?: "AI TEXT\n") + chunk)
+        } else {
+            streamingDiagnosticIndex = entries.size
+            entries += DeveloperDiagnostic("AI text · streaming", "AI TEXT\n$chunk", DiagnosticKind.AI_OUTPUT)
+        }
+        _diagnostics.value = entries
+    }
+
+    private fun finishModelText(text: String, summary: String = "AI text") {
+        val entries = _diagnostics.value.toMutableList()
+        val index = streamingDiagnosticIndex
+        if (index != null && index in entries.indices) {
+            entries[index] = DeveloperDiagnostic("$summary · ${text.length} chars", "AI TEXT\n$text", DiagnosticKind.AI_OUTPUT)
+            _diagnostics.value = entries
+        } else {
+            publishDiagnostic("$summary · ${text.length} chars", "AI TEXT\n$text", DiagnosticKind.AI_OUTPUT)
+        }
+        streamingDiagnosticIndex = null
+    }
+
+    private fun preserveResetModelText(text: String) {
+        if (text.isNotEmpty()) finishModelText(text, "AI text · retry/reset fragment")
+        else streamingDiagnosticIndex = null
+    }
 
     private val _liveSearches = MutableStateFlow(0)
 
@@ -298,6 +345,7 @@ class AgentRunner(
             runSlot.release(launched) {
                 started.releaseNow()
                 rawStream = ""
+                streamBase = ""
                 _streamingText.value = ""
                 _liveSteps.value = emptyList()
                 _liveSearches.value = 0
@@ -372,6 +420,12 @@ class AgentRunner(
         st.runJob = currentCoroutineContext()[Job]
         // Read once: getters in this very large method trip a D8 register bug (VerifyError on device).
         val msg = RunMessages()
+        val developerDiagnostics = settings.developerDiagnostics.first()
+        val screenControlEnabled = settings.screenControl.first()
+        _liveSteps.value = emptyList()
+        _liveSearches.value = 0
+        _diagnostics.value = emptyList()
+        streamingDiagnosticIndex = null
 
         // Shows the overlay; from then on, losing the accessibility service cancels the run as a failure.
         suspend fun engage(): Boolean {
@@ -409,7 +463,8 @@ class AgentRunner(
             // A conversation deleted meanwhile (retention, another screen): the run moves to a new one.
             val id = storeUserMessage(firstId, text, attachments, source.messageIsThirdParty(routine, suggested, attachments))
             st.conversation = id
-            if (source == Source.ASSIST && !engage()) {
+            // Do not start the blocking live overlay for ordinary assistant replies when screen control is off.
+            if (source == Source.ASSIST && screenControlEnabled && !engage()) {
                 st.reply = msg.noService
                 toast(msg.noService)
                 return
@@ -530,7 +585,7 @@ class AgentRunner(
                     fixedSend = routine?.fixedSend,
                     appContext = context,
                     inlineRisk = settings.riskJudge.first(),
-                    screenControl = settings.screenControl.first(),
+                    screenControl = screenControlEnabled,
                 ).also {
                     // A suggestion's prompt came from screen text, so the run is third-party from its first step;
                     // so is a run with MCP tools, whose descriptions the server wrote (and may change any time).
@@ -539,7 +594,20 @@ class AgentRunner(
                 },
                 queue,
                 instructions = instructions,
-                onTimings = { Log.i(TAG, "timing ${it.format()}") },
+                onTimings = {
+                    Log.i(TAG, "timing ${it.format()}")
+                    if (developerDiagnostics) {
+                        val line = "Timing · ${it.format()}"
+                        overlay.addDebugLine(line)
+                        publishDiagnostic(line)
+                    }
+                },
+                onDebug = {
+                    if (developerDiagnostics) {
+                        overlay.addDebugLine(it)
+                        publishDiagnostic(it)
+                    }
+                },
                 helperModel = helperModel,
                 appTips = if (policy.appTips) {
                     { pkg -> AppTips.note(pkg, tips.top(pkg, text, TIPS_PER_APP)) }
@@ -555,27 +623,35 @@ class AgentRunner(
                         st.modelCalls.incrementAndGet()
                         st.earlierSearches += st.turnSearches.size
                         st.turnSearches.clear()
+                        // Keep already-emitted user-facing text visible while the next tool/model turn runs.
+                        streamBase = _streamingText.value
                         rawStream = ""
-                        _streamingText.value = ""
                     }
                     AgentEvent.TextReset -> {
                         st.turnSearches.clear()
                         _liveSearches.value = st.searchCount()
+                        // Keep even text from a response discarded by a retry in the UI-only verbatim trace.
+                        if (developerDiagnostics) preserveResetModelText(rawStream)
+                        // Discard only this retried model call's fragments, not earlier streamed turns.
                         rawStream = ""
-                        _streamingText.value = ""
+                        _streamingText.value = streamBase
                     }
                     is AgentEvent.TextDelta -> {
                         rawStream += event.text
-                        _streamingText.value = WebSearch.stripMarks(rawStream)
+                        if (developerDiagnostics) appendModelTextChunk(event.text)
+                        _streamingText.value = WebSearch.stripMarks(streamBase + rawStream)
                     }
                     // Handled before the loop touches the device, so touches are blocked in time.
                     AgentEvent.DeviceUse -> {
                         st.deviceUsed = true
-                        if (!engage()) throw NoServiceException()
+                        if (screenControlEnabled && !engage()) throw NoServiceException()
                     }
                     is AgentEvent.Acting -> publishStep(st.runSteps, event.description)
                     // This text was also streamed as deltas; it is kept once, as a step.
-                    is AgentEvent.Log -> publishStep(st.runSteps, event.text)
+                    is AgentEvent.Log -> {
+                        if (developerDiagnostics) finishModelText(event.text, "AI text · ${event.text.lineSequence().firstOrNull().orEmpty().take(120)}")
+                        publishStep(st.runSteps, event.text)
+                    }
                     is AgentEvent.Card -> st.runCards += event.card
                     is AgentEvent.Remembered -> st.remembered += event.memory
                     is AgentEvent.Forgot -> st.forgotten += event.memory
@@ -583,13 +659,37 @@ class AgentRunner(
                     is AgentEvent.Searching -> {
                         st.turnSearches += event.id ?: "#${st.turnSearches.size}"
                         _liveSearches.value = st.searchCount()
+                        if (developerDiagnostics) publishDiagnostic(
+                            "Web search · ${event.queries.size} ${if (event.queries.size == 1) "query" else "queries"}",
+                            "AI WEB SEARCH CALL\n${event.queries.joinToString("\n")}\nsearch id: ${event.id.orEmpty()}",
+                            DiagnosticKind.TOOL_INPUT,
+                        )
                     }
-                    is AgentEvent.Sources -> synchronized(st.sources) {
-                        for (s in event.sources) st.sources.putIfAbsent(s.url, SourceLink(s.title, s.url))
+                    is AgentEvent.Sources -> {
+                        if (developerDiagnostics) publishDiagnostic(
+                            "Web search response · ${event.sources.size} sources",
+                            "WEB SEARCH RESPONSE\n" + event.sources.joinToString("\n\n") { "${it.title}\n${it.url}" },
+                            DiagnosticKind.TOOL_OUTPUT,
+                        )
+                        synchronized(st.sources) {
+                            for (s in event.sources) st.sources.putIfAbsent(s.url, SourceLink(s.title, s.url))
+                        }
                     }
-                    is AgentEvent.Usage ->
+                    is AgentEvent.Usage -> {
                         Log.i(TAG, "step=${event.step} in=${event.inputTokens} cached=${event.cachedTokens} out=${event.outputTokens} ms=${event.millis}")
+                        if (developerDiagnostics) {
+                            val speed = if (event.millis > 0) event.outputTokens * 1000.0 / event.millis else 0.0
+                            publishDiagnostic(
+                                "Model call · input ${event.inputTokens} tokens (${event.cachedTokens} cached) · output ${event.outputTokens} tokens · ${event.millis} ms · ${"%.1f".format(java.util.Locale.ROOT, speed)} output tokens/s",
+                            )
+                        }
+                    }
+                    is AgentEvent.Trace -> if (developerDiagnostics) publishDiagnostic(event.summary, event.verbatim, event.kind)
                     is AgentEvent.Finished -> {
+                        if (developerDiagnostics) finishModelText(
+                            event.summary,
+                            "AI final text · ${event.summary.lineSequence().firstOrNull().orEmpty().take(120)}",
+                        )
                         finishing = true
                         st.reply = WebSearch.stripMarks(event.summary)
                         st.outcome = RunOutcome.FINISHED
@@ -782,6 +882,7 @@ class AgentRunner(
             guarded("usage log") { usage.record(kind, count = calls) }
         }
         rawStream = ""
+        streamBase = ""
         _streamingText.value = ""
         _liveSteps.value = emptyList()
         _liveSearches.value = 0

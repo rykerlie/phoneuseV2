@@ -44,6 +44,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.runtime.collectAsState
@@ -52,7 +53,10 @@ import com.phoneuse.app.AppGraph
 import com.phoneuse.app.ReadAloud
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,6 +66,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -83,6 +88,8 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import com.phoneuse.chat.MessageRole
 import com.phoneuse.chat.StepLog
+import com.phoneuse.chat.DeveloperDiagnostic
+import com.phoneuse.chat.DiagnosticKind
 import com.phoneuse.notify.NotifyText
 import com.phoneuse.ui.cards.ResultCard
 import com.phoneuse.ui.fold.PaneCard
@@ -114,6 +121,7 @@ fun MessageList(
     onOpenMemory: () -> Unit = {},
     /** The card the unfolded result pane shows (PaneCard.key); it is not repeated in the conversation. */
     paneCardKey: String? = null,
+    diagnostics: List<DeveloperDiagnostic> = emptyList(),
 ) {
     val onCardAction = rememberCardActionRunner(onCardPrompt)
     // Prompt buttons work only on the newest card of their kind (CardStaleness).
@@ -125,8 +133,8 @@ fun MessageList(
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.Bottom),
     ) {
-        if (live) {
-            item(key = "live") { LiveAnswer(streaming, liveSteps, liveSearches) }
+        if (live || liveSteps.isNotEmpty() || diagnostics.isNotEmpty()) {
+            item(key = "live") { LiveAnswer(streaming, liveSteps, liveSearches, diagnostics, active = live) }
         }
         items(messages.asReversed(), key = { it.id }) { m ->
             when (m.role) {
@@ -147,9 +155,14 @@ fun copyToClipboard(context: Context, text: String) {
 /** Long-press copies [text]; no ripple, so it does not flash the whole answer. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Modifier.copyOnLongPress(text: String): Modifier {
+private fun Modifier.copyOnLongPress(text: String): Modifier = copyOnLongPress { text }
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun Modifier.copyOnLongPress(textProvider: () -> String): Modifier {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val latestTextProvider by rememberUpdatedState(textProvider)
     val interaction = remember { MutableInteractionSource() }
     return this
         .combinedClickable(
@@ -159,7 +172,7 @@ private fun Modifier.copyOnLongPress(text: String): Modifier {
             onLongClickLabel = tr("Copy", "복사"),
             onLongClick = {
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                copyToClipboard(context, text)
+                copyToClipboard(context, latestTextProvider())
             },
         )
 }
@@ -507,9 +520,25 @@ private fun StepLines(steps: List<StepLog>, modifier: Modifier = Modifier) {
 
 /** Streamed assistant updates and action progress, kept inside a bounded, expandable card. */
 @Composable
-private fun LiveAnswer(streaming: String, steps: List<StepLog>, searches: Int) {
+private fun LiveAnswer(streaming: String, steps: List<StepLog>, searches: Int, diagnostics: List<DeveloperDiagnostic>, active: Boolean) {
     var open by rememberSaveable { mutableStateOf(true) }
-    val hasDetails = streaming.isNotBlank() || steps.isNotEmpty() || searches > 0
+    val hasDetails = streaming.isNotBlank() || steps.isNotEmpty() || searches > 0 || diagnostics.isNotEmpty()
+    val liveScroll = rememberScrollState()
+    var followLiveTail by rememberSaveable { mutableStateOf(true) }
+    LaunchedEffect(liveScroll) {
+        var previousValue = liveScroll.value
+        snapshotFlow { liveScroll.value to liveScroll.maxValue }.collect { (value, max) ->
+            if (value != previousValue) followLiveTail = followsLatest(value, max, thresholdPx = 48)
+            previousValue = value
+        }
+    }
+    val diagnosticContentVersion = diagnostics.sumOf { it.verbatim?.length ?: it.summary.length }
+    LaunchedEffect(streaming.length, steps.size, searches, diagnostics.size, diagnosticContentVersion, followLiveTail) {
+        if (followLiveTail) {
+            withFrameNanos { }
+            liveScroll.animateScrollTo(liveScroll.maxValue)
+        }
+    }
     val shape = RoundedCornerShape(14.dp)
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (hasDetails) {
@@ -530,32 +559,130 @@ private fun LiveAnswer(streaming: String, steps: List<StepLog>, searches: Int) {
                 ) {
                     AgentDot()
                     Spacer(Modifier.width(10.dp))
-                    val title = steps.lastOrNull()?.text?.let { tr("Working · $it", "작업 중 · $it") }
-                        ?: if (searches > 0) tr("Searching", "검색 중")
-                        else tr("Live update", "실시간 진행")
+                    val title = if (!active) tr("Developer diagnostics", "개발자 진단") else
+                        steps.lastOrNull()?.text?.let { tr("Working · $it", "작업 중 · $it") }
+                            ?: if (searches > 0) tr("Searching", "검색 중")
+                            else tr("Live update", "실시간 진행")
                     Text(title, Modifier.weight(1f), fontSize = 13.5.sp, color = pu.liveText, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.width(8.dp))
                     if (steps.isNotEmpty()) Text("${steps.size}", style = MonoStyle, fontSize = 12.5.sp, color = pu.liveText.copy(alpha = 0.8f))
                     Text(if (open) "⌄" else "›", Modifier.padding(start = 8.dp), fontSize = 16.sp, color = pu.liveText)
                 }
                 AnimatedVisibility(open, enter = expandVertically(), exit = shrinkVertically()) {
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 240.dp)
-                            .verticalScroll(rememberScrollState())
-                            .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (searches > 0) SearchLine(searches)
-                        if (streaming.isNotBlank()) MarkdownText(Markdown.withoutOpenLink(streaming), Modifier.fillMaxWidth(), color = pu.text2)
-                        if (steps.isNotEmpty()) StepLines(steps)
+                    Column(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 240.dp)
+                                .verticalScroll(liveScroll)
+                                .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (searches > 0) SearchLine(searches)
+                            if (streaming.isNotBlank()) MarkdownText(Markdown.withoutOpenLink(streaming), Modifier.fillMaxWidth(), color = pu.text2)
+                            if (steps.isNotEmpty()) StepLines(steps)
+                            if (diagnostics.isNotEmpty()) DeveloperDiagnosticsBox(diagnostics) { followLiveTail = it }
+                        }
+                        if (!followLiveTail) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                Text(
+                                    tr("↓ New activity · latest", "↓ 새 활동 · 최신으로"),
+                                    Modifier.clickable { followLiveTail = true }.padding(horizontal = 14.dp, vertical = 5.dp),
+                                    fontSize = 11.5.sp, color = pu.liveText,
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
-        ThinkingDots()
+        if (active && streaming.isBlank()) ThinkingDots()
     }
+}
+
+@Composable
+private fun DeveloperDiagnosticsBox(entries: List<DeveloperDiagnostic>, onFollowLatestChanged: (Boolean) -> Unit) {
+    var verbatim by rememberSaveable { mutableStateOf(false) }
+    val scroll = rememberScrollState()
+    val visibleLines = remember(entries, verbatim) { diagnosticLines(entries, verbatim) }
+    var followDiagnosticTail by rememberSaveable { mutableStateOf(true) }
+    val followLatestChanged by rememberUpdatedState(onFollowLatestChanged)
+    LaunchedEffect(scroll) {
+        var previousValue = scroll.value
+        snapshotFlow { scroll.value to scroll.maxValue }.collect { (value, max) ->
+            if (value != previousValue) {
+                val nextFollow = followsLatest(value, max)
+                if (nextFollow != followDiagnosticTail) {
+                    followDiagnosticTail = nextFollow
+                    followLatestChanged(nextFollow)
+                }
+            }
+            previousValue = value
+        }
+    }
+    val diagnosticContentVersion = entries.sumOf { it.verbatim?.length ?: it.summary.length }
+    LaunchedEffect(entries.size, diagnosticContentVersion, verbatim, followDiagnosticTail) {
+        if (followDiagnosticTail) {
+            withFrameNanos { }
+            scroll.animateScrollTo(scroll.maxValue)
+        }
+    }
+    val shape = RoundedCornerShape(10.dp)
+    Column(
+        Modifier.fillMaxWidth().clip(shape).background(pu.liveBg.copy(alpha = 0.88f)).border(1.dp, pu.liveBorder, shape)
+            .copyOnLongPress { diagnosticCopyText(entries, verbatim) }.padding(9.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                tr("Developer diagnostics · UI only", "개발자 진단 · 화면 전용"),
+                Modifier.weight(1f), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = pu.liveText,
+            )
+            DiagnosticModeButton(tr("Summary", "요약"), selected = !verbatim) { verbatim = false }
+            Spacer(Modifier.width(5.dp))
+            DiagnosticModeButton(tr("Verbatim", "원문"), selected = verbatim) { verbatim = true }
+            if (!followDiagnosticTail) {
+                Spacer(Modifier.width(5.dp))
+                DiagnosticModeButton(tr("↓ Latest", "↓ 최신"), selected = false) {
+                    followDiagnosticTail = true
+                    onFollowLatestChanged(true)
+                }
+            }
+        }
+        Text(
+            tr("Long-press this panel to copy the selected log", "패널을 길게 눌러 선택한 로그 복사"),
+            Modifier.padding(top = 2.dp, bottom = 4.dp), fontSize = 10.sp, color = pu.textSub,
+        )
+        Column(Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            visibleLines.forEachIndexed { index, line ->
+                val entry = entries[index]
+                val panelColor = when (entry.kind) {
+                    DiagnosticKind.AI_OUTPUT -> pu.accentSoft
+                    DiagnosticKind.TOOL_INPUT -> pu.bubble
+                    DiagnosticKind.TOOL_OUTPUT -> pu.surface
+                    DiagnosticKind.METRICS -> pu.liveBg
+                }
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(7.dp)).background(panelColor)
+                        .border(0.5.dp, pu.liveBorder, RoundedCornerShape(7.dp)).padding(7.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(diagnosticKindLabel(entry.kind), fontSize = 9.5.sp, fontWeight = FontWeight.Bold, color = pu.liveText)
+                    Text(line, fontSize = 10.5.sp, lineHeight = 14.sp, color = pu.text2, fontFamily = FontFamily.Monospace)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticModeButton(label: String, selected: Boolean, onClick: () -> Unit) {
+    Text(
+        label,
+        Modifier.clip(RoundedCornerShape(7.dp)).background(if (selected) pu.accent.copy(alpha = 0.20f) else Color.Transparent)
+            .clickable(role = Role.Button, onClick = onClick).padding(horizontal = 8.dp, vertical = 5.dp),
+        fontSize = 10.5.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+        color = if (selected) pu.liveText else pu.textSub,
+    )
 }
 
 /** The blue agent dot with its soft halo. */

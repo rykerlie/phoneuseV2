@@ -53,6 +53,10 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
         onUsage: suspend (Usage) -> Unit,
         interrupted: () -> Boolean = { false },
         random: kotlin.random.Random = kotlin.random.Random.Default,
+        /** UI-only timing, never added to the helper or main-model context. */
+        onToolResult: suspend (String, String) -> Unit = { _, _ -> },
+        /** UI-only duration for each helper-model API request. */
+        onModelTiming: suspend (String) -> Unit = {},
     ): Result {
         val start = executor.observe()
         var current = start.screen
@@ -72,6 +76,8 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
             }
             // Told before its last call, so what it collected is reported instead of lost at the step limit.
             if (step == maxSteps && maxSteps > 1) input += InputItem.UserText(LAST_STEP)
+            val modelStartedNs = System.nanoTime()
+            onModelTiming("Helper AI API request #$step → ${model.javaClass.simpleName.ifBlank { "Model API" }} started")
             val turn = try {
                 ModelRetry.call(random = random) { model.next(INSTRUCTIONS, input, tools) }
             } catch (e: CancellationException) {
@@ -79,6 +85,8 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
             } catch (e: ModelException) {
                 available = false
                 return Result(false, "helper unavailable (${e.message}); do this yourself", current, scrolls, step - 1)
+            } finally {
+                onModelTiming("Helper AI API request #$step ← finished in ${(System.nanoTime() - modelStartedNs) / 1_000_000}ms")
             }
             turn.usage?.let { onUsage(it) }
             input += turn.reasoning
@@ -105,7 +113,14 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
                 continue
             }
             onAction(call, current)
+            val actionStarted = System.nanoTime()
             val result = executor.execute(call, current, fromHelper = true)
+            val kind = when {
+                result.output.startsWith("ERROR") -> "error"
+                result.output.startsWith("CANCELLED") -> "cancelled"
+                else -> "returned"
+            }
+            val toolMillis = (System.nanoTime() - actionStarted) / 1_000_000
             var out = result.output
             result.screen?.let { screen ->
                 // Only the newest screen stays in full, as in the main loop; a revisit says so.
@@ -117,6 +132,7 @@ class Helper(private val model: ModelClient, private val executor: ToolExecutor)
                     out = ScreenJournal.withNote(out, seen)
                 }
             }
+            onToolResult("Helper tool ${call.name} $kind · ${toolMillis}ms", out)
             input += InputItem.FunctionOutput(call.callId, out)
             sendBackUnrun()
             // A declined confirmation is the user's answer: the helper does not try again.
