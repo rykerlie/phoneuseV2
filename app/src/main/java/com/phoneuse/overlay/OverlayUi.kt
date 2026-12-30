@@ -1,6 +1,7 @@
 package com.phoneuse.overlay
 
 import com.phoneuse.i18n.tr
+import com.phoneuse.risk.RiskCategory
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -84,6 +85,7 @@ import com.phoneuse.ui.chat.CardHeader
 import com.phoneuse.ui.chat.ConfirmDetails
 import com.phoneuse.ui.chat.OptionButtons
 import com.phoneuse.ui.chat.confirmCopy
+import com.phoneuse.ui.chat.confirmationWaitNote
 import com.phoneuse.ui.chat.look
 import com.phoneuse.ui.theme.ButtonKind
 import com.phoneuse.ui.theme.ButtonPair
@@ -91,6 +93,8 @@ import com.phoneuse.ui.theme.IconBtn
 import com.phoneuse.ui.theme.PlexSans
 import com.phoneuse.ui.theme.PuButton
 import com.phoneuse.ui.theme.PuIcons
+import com.phoneuse.ui.chat.copyToClipboard
+import androidx.compose.ui.platform.LocalContext
 import com.phoneuse.ui.theme.SendCircle
 import com.phoneuse.ui.theme.pu
 import kotlinx.coroutines.delay
@@ -357,13 +361,22 @@ private fun StatusDot(live: Boolean) {
 @Composable
 private fun RunTraceBox(lines: List<String>) {
     if (lines.isEmpty()) return
+    val context = LocalContext.current
     val scroll = rememberScrollState()
     LaunchedEffect(lines.size) { scroll.animateScrollTo(scroll.maxValue) }
     val shape = RoundedCornerShape(10.dp)
     Column(
         Modifier.fillMaxWidth().clip(shape).background(pu.liveBg.copy(alpha = 0.88f)).border(1.dp, pu.liveBorder, shape).padding(9.dp),
     ) {
-        Text(tr("Run log · UI only", "실행 로그 · 화면 전용"), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = pu.liveText)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(tr("Run log · UI only", "실행 로그 · 화면 전용"), Modifier.weight(1f), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = pu.liveText)
+            Text(
+                tr("Copy log", "로그 복사"),
+                Modifier.clickable(role = Role.Button) { copyToClipboard(context, lines.takeLast(120).joinToString("\n\n")) }
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = pu.liveText,
+            )
+        }
         Spacer(Modifier.height(4.dp))
         Column(Modifier.fillMaxWidth().heightIn(max = 170.dp).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             lines.takeLast(120).forEach { line ->
@@ -508,6 +521,9 @@ private fun ColumnScope.CardBody(card: DockCard, onResult: (String) -> Unit) {
             CardHeader(look.icon, look.fg, look.soft, copy.kicker, copy.question)
             ConfirmDetails(copy)
             copy.note?.let { Text(it, fontSize = 12.5.sp, lineHeight = 18.sp, color = c.textSub) }
+            if (card.category != RiskCategory.DELETE) {
+                Text(confirmationWaitNote(), fontSize = 12.5.sp, lineHeight = 18.sp, color = c.textSub)
+            }
             ButtonPair {
                 PuButton(tr("Deny", "거부"), { onResult(OverlayUserGate.CONFIRM_NO) }, Modifier.weight(1f), ButtonKind.OUTLINE)
                 PuButton(

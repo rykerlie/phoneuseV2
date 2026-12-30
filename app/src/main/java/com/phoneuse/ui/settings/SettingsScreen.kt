@@ -194,7 +194,7 @@ fun SettingsScreen(
     var shorten by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     val modelAuto by settings.modelAuto.collectAsState(true)
     val retention by settings.retentionDays.collectAsState(0)
-    val confirmSend by settings.confirmSend.collectAsState(true)
+    val confirmSend by settings.confirmSend.collectAsState(false)
     val riskJudge by settings.riskJudge.collectAsState(true)
     val understand by settings.understandNotifications.collectAsState(true)
     val assistAction by settings.assistAction.collectAsState(SettingsStore.DEFAULT_ASSIST_ACTION)
@@ -267,7 +267,7 @@ fun SettingsScreen(
                     secondAnswerer,
                 ) { v -> scope.launch { settings.setSecondAnswerer(v) } }
                 SubRow(tr("Answerer prompt", "답변자 프롬프트"), tr("Configure how the second AI predicts", "두 번째 AI의 예측 방식 설정"), onClick = { answererPromptDraft = secondAnswererPrompt; answererPromptDialog = true })
-                SwitchRow(tr("Screen control", "화면 제어"), tr("Lets the AI read and control what is on your screen", "AI가 화면을 읽고 조작하는 것을 허용"), screenControl) { v -> scope.launch { settings.setScreenControl(v) } }
+                SwitchRow(tr("Screen control", "화면 제어"), tr("Allow the AI to read and control your screen. Separate from Android Accessibility; turning this off does not turn that service off.", "AI가 화면을 읽고 조작하도록 허용해요. Android 접근성 설정과 별개이며, 이 설정을 끄더라도 접근성 서비스는 꺼지지 않아요."), screenControl) { v -> scope.launch { settings.setScreenControl(v) } }
                 SubRow(tr("Tone and name", "말투와 호칭"), styleSummary(memory.personalization), onClick = { styleDialog = true })
                 SubRow(
                     tr("Tell me about you", "나에 대해 알려주기"),
@@ -309,13 +309,12 @@ fun SettingsScreen(
 
             Section(tr("Phone control", "폰 조작"))
             Group {
-                // Money, security and deletion are the user's always-confirm scope.
                 LockRow(tr("Confirm before payments and transfers", "결제 · 송금 전 확인"), first = true)
                 LockRow(tr("You enter passwords yourself", "비밀번호 입력은 직접"))
                 LockRow(tr("Confirm before deleting", "삭제 전 확인"))
                 SwitchRow(
-                    tr("Confirm before sending messages", "메시지 보내기 전 확인"),
-                    tr("Asks before sending messages or mail, calling, posting, or changing alarms and wallpaper. A call, alarm or timer you asked for yourself, or a text you dictated word for word, goes ahead without asking. Off: still confirms in tasks that read SMS or outside content", "메시지·메일·전화·게시, 알람·배경화면을 바꾸기 전에 물어봐요. 직접 요청한 전화·알람·타이머와 내용까지 그대로 불러 준 문자는 묻지 않고 진행해요. 꺼도 문자(SMS)나 외부 내용을 읽은 작업에서는 확인해요"),
+                    tr("Confirm before other actions", "그 외 작업 전 확인"),
+                    tr("Also ask before sending messages or email, calls, alarms, security actions, and other changes. Off by default.", "문자·메일 전송, 전화, 알람, 보안 작업 및 기타 변경도 확인해요. 기본값은 꺼짐이에요."),
                     confirmSend,
                 ) { v -> scope.launch { settings.setConfirmSend(v) } }
                 SwitchRow(
@@ -501,7 +500,7 @@ fun SettingsScreen(
             ) { seconds -> scope.launch { settings.setDictationWaitSeconds(seconds) } }
             Choice.SCREEN -> ChoiceDialog(
                 tr("Screen content sent to the model", "모델에 보내는 화면 내용"), SCREEN_LABELS, screenContent, close,
-                note = tr("With ‘Text only’, no screenshots are sent, just the text and structure of the screen. Screens made only of images get harder to handle.", "‘글자만’이면 화면 캡처는 보내지 않고 화면의 글자와 구조만 보내요. 그림으로만 된 화면은 다루기 어려워져요."),
+                note = tr("With ‘Text only’, screenshots stay on-device: the app locally recognizes screen text (including Chinese) and sends only text and accessibility structure. Unlabeled visual-only icons still need screenshots to identify.", "‘글자만’에서는 화면 캡처를 기기 안에서만 처리해 중국어를 포함한 글자를 인식하고, 텍스트와 접근성 구조만 전송해요. 라벨 없는 그림 아이콘을 식별하려면 화면 캡처를 켜야 해요."),
             ) { v -> scope.launch { settings.setScreenContent(v) } }
         }
     }

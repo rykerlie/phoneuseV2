@@ -24,10 +24,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import com.google.mlkit.vision.common.InputImage
 import android.graphics.BitmapFactory
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlin.coroutines.resume
 import kotlin.math.hypot
 import kotlin.math.abs
@@ -79,12 +76,8 @@ class ToolExecutor(
     messaging: MessagingAccess? = null,
     /** make_routine; null leaves it out. */
     routines: RoutineAccess? = null,
-    /**
-     * Settings "메시지 보내기 전 확인" (see [ConfirmPolicy]): false lets SEND and CHANGE go without a card. It applies
-     * only where the user wrote the request ([trustUserAuthorized]); send_sms, MONEY and SECURITY always ask, and
-     * DELETE asks unless the user asked for that deletion ([deleteSkips]).
-     */
-    confirmSend: Boolean = true,
+    /** Settings: also ask before non-delete and non-payment risk actions; off by default. */
+    private val confirmSend: Boolean = false,
     /** Settings "모델에 보내는 화면 내용: 글자만": false keeps screenshots out of the run (the screen tree still goes). */
     private val screenshots: Boolean = true,
     /**
@@ -104,15 +97,8 @@ class ToolExecutor(
     /** Settings "Screen control": false leaves the screen tools out of the offered list (see [ScreenGate]). */
     private val screenControl: Boolean = true,
 ) {
-    /**
-     * The gate for every confirmation the setting may skip; send_sms keeps [gate] (it always asks). Decided at each
-     * confirmation: a card is skipped only while the switch is off, the user wrote the request, the history is clean
-     * and this run has not read third-party text so far (a screen, a notification, a mail). A routine run ignores the
-     * switch (its only skip is its own [fixedSend] match; the runner also passes confirmSend for every routine).
-     */
-    private val confirming: UserGate = ConfirmPolicyGate(gate) {
-        confirmSend || !trustUserAuthorized || historyTainted || runThirdParty || fixedSend != null
-    }
+    /** Routes delete and payment approvals always; the setting optionally adds other risk categories. */
+    private val confirming: UserGate = ConfirmPolicyGate(gate) { confirmSend }
     /** Third-party text entered this run itself (history aside). */
     @Volatile private var runThirdParty = false
 
@@ -150,16 +136,6 @@ class ToolExecutor(
         val text = norm(body)
         if (text.isEmpty() || !words.contains(text)) return false
         return if (to.none(Char::isLetter)) saysNumber(words, to) else saysName(words, to)
-    }
-
-    /**
-     * Whether the user's own words in this run ask for a deletion (a delete verb in [userWords]). Deterministic: what
-     * the run read on screens never counts. Never in a routine or card-started run, and never for the helper.
-     */
-    fun userAskedDelete(): Boolean {
-        if (!trustUserAuthorized || helperCall || fixedSend != null) return false
-        val words = userWords.toString()
-        return DELETE_VERBS_CJK.any { it in words } || DELETE_VERBS_EN.containsMatchIn(words)
     }
 
     /**
@@ -205,26 +181,6 @@ class ToolExecutor(
             (email == null || norm(email).let { it.isNotEmpty() && it in words })
     }
 
-    /**
-     * A DELETE that may go without a card: the user asked for a deletion ([userAskedDelete]) and the model declares
-     * this one is what they named, a single item (or exactly those named) and recoverable, and no permanent or bulk
-     * word ([RiskGuard.irreversible]) is on the control or its dialog. No judgment (off, slow, failed): the card.
-     */
-    private fun deleteSkips(judgment: RiskJudge.Judgment?, vararg texts: String?): Boolean =
-        judgment != null && judgment.category == RiskCategory.DELETE && judgment.requested && !judgment.bulk &&
-            !judgment.irreversible && userAskedDelete() && !userAskedBulkDelete() &&
-            !RiskGuard.irreversible(*texts, judgment.effect)
-
-    /**
-     * Whether the user's words ask to delete everything or many items ("전부 삭제", "delete all"). Such a request is
-     * carried out one item at a time, and each single delete may look requested and not bulk to the model, so it keeps
-     * the card on every step.
-     */
-    private fun userAskedBulkDelete(): Boolean {
-        val words = norm(userWords.toString())
-        return BULK_WORDS_CJK.any { it in words } || BULK_WORDS_EN.containsMatchIn(words)
-    }
-
     /** True while the delegate helper's call runs: the helper never saw the user's words (see [userAuthorized]). */
     private var helperCall = false
 
@@ -234,7 +190,7 @@ class ToolExecutor(
             device, gate, confirming, files, memory, phone, messaging, routines, connectors,
             runTainted = { runThirdParty }, historyTainted = historyTainted,
             screen = if (screenControl) ScreenModule() else ScreenGate(ScreenModule()), context = appContext,
-            userFixedSend = ::userFixedSend, userAskedDelete = ::userAskedDelete,
+            userFixedSend = ::userFixedSend,
             userAskedCall = ::userAskedCall, userAskedAlarm = ::userAskedAlarm, userAskedTimer = ::userAskedTimer,
             userGaveContact = ::userGaveContact,
         ),
@@ -267,6 +223,10 @@ class ToolExecutor(
     }
 
     private var lastRead: ScreenRead? = null
+
+    private data class GridReference(val id: String, val grid: ScreenGrid, val fingerprint: Int, val width: Int, val height: Int)
+    private var gridReference: GridReference? = null
+    private var gridSequence = 0
 
     /** The pending [ScreenWatch] of the last screen read, if that read ended early; clears it. */
     fun takeWatch(): ScreenWatch? = watch.also { watch = null }
@@ -302,7 +262,7 @@ class ToolExecutor(
         try {
             // Enforce before argument parsing, screen refreshes, or dispatch; even a stale/malicious tool call
             // must not read or act on the screen when the user disabled screen control.
-            if (!screenControl && call.name in SCREEN_CONTROL_TOOLS) return error("screen control is off in Settings")
+            if (!screenControl && call.name in SCREEN_CONTROL_TOOLS) return error("AI screen control is disabled in OpenPhoneUse settings. Android's accessibility service is a separate setting and can remain enabled.")
             if (!screenshots && call.name in SCREEN_CAPTURE_TOOLS) return error("screen capture is off in Settings")
             if (current != null && call.name in SCREEN_TOOLS && interruptedSinceRead()) return interrupted()
             val args = parseArgs(call.argumentsJson)
@@ -366,7 +326,7 @@ class ToolExecutor(
         override val userText: Set<String> get() = inner.userText
         override suspend fun run(name: String, args: JsonObject, context: ToolContext): ToolResult =
             if (name in KEEP) inner.run(name, args, context)
-            else ToolResult("ERROR: screen control is off in Settings.", null, null, null)
+            else ToolResult("ERROR: AI screen control is disabled in OpenPhoneUse settings. Android's accessibility service is a separate setting and may remain enabled.", null, null, null)
 
         companion object {
             private val KEEP = setOf("list_apps")
@@ -385,7 +345,16 @@ class ToolExecutor(
                 "tap_and_verify" -> tapAndVerify(args)
                 "list_apps" -> listApps(args.str("query"))
                 "screenshot" -> screenshotTool()
-                "get_screen" -> observe()
+                "get_screen" -> {
+                    val observed = refresh()
+                    gridReference = if (args.bool("grid") == true) {
+                        val snapshot = lastRead?.tree ?: device.snapshot()
+                        GridReference("grid-${++gridSequence}", ScreenGrid.full(observed.displayWidth, observed.displayHeight, observed.density), ScreenJournal.fingerprint(observed), observed.displayWidth, observed.displayHeight)
+                    } else null
+                    screenResult(if (gridReference != null) "GRID ${gridReference!!.id}: labels are column letters then row numbers; use refine_grid for more detail." else "", observed)
+                }
+                "refine_grid" -> refineGrid(args)
+                "tap_grid" -> tapGrid(args)
                 "batch" -> batch(args, current ?: return error("no screen"))
                 in BATCH_TOOLS -> {
                     // The settle compares against the live screen the step acted on, when it read one.
@@ -452,7 +421,7 @@ class ToolExecutor(
                 // never approves a send without seeing what goes.
                 val gated = allowed(tool, index, now, args, typed = text)
                 if (gated == Gate.DENIED) return null
-                if (args.bool("submit") == true && !userAuthorized(args, now, index, text) &&
+                if (confirmSend && args.bool("submit") == true && !userAuthorized(args, now, index, text) &&
                     gated != Gate.CONFIRMED_SEND && !isSearchField(node) &&
                     !confirmOnScreen(now, RiskCategory.SEND, tr("Type and send: \"${preview(text, SEND_PREVIEW_CHARS)}\"", "입력 후 전송: \"${preview(text, SEND_PREVIEW_CHARS)}\""))
                 ) {
@@ -880,11 +849,7 @@ class ToolExecutor(
         // The model's own declaration may add risk or clear a weak keyword hit; without one the keywords decide alone.
         val judgment = if (inlineRisk && RiskJudge.judges(tool, screen.packageName)) RiskJudge.fromArgs(args) else null
         val cat = RiskCombine.combine(match, judgment) ?: return null
-        val needsConfirm = when (cat) {
-            RiskCategory.SEND -> tool in TWO_FINGER_TOOLS || !userAuthorized(args, screen, index.takeIf { typed != null }, typed)
-            RiskCategory.DELETE -> tool in TWO_FINGER_TOOLS || !deleteSkips(judgment, label, context, name, screen.packageName)
-            else -> true
-        }
+        val needsConfirm = cat in ConfirmPolicy.ALWAYS_CONFIRM || confirmSend
         return if (needsConfirm) Confirmation(cat, cardControl(tool, name, context, typed), judgment?.effect) else null
     }
 
@@ -1075,28 +1040,14 @@ class ToolExecutor(
 
     private data class OcrItem(val text: String, val bounds: Bounds)
 
-    private suspend fun recognizeText(image: ByteArray, screen: CompressedScreen): List<OcrItem> =
-        suspendCancellableCoroutine { continuation ->
-            val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-            val bitmap = BitmapFactory.decodeByteArray(image, 0, image.size)
-            if (bitmap == null) {
-                if (continuation.isActive) continuation.resume(emptyList())
-                recognizer.close()
-                return@suspendCancellableCoroutine
-            }
-            val input = InputImage.fromBitmap(bitmap, 0)
-            recognizer.process(input)
-                .addOnSuccessListener { result ->
-                    if (continuation.isActive) continuation.resume(result.textBlocks.flatMap { block ->
-                        block.lines.mapNotNull { line -> line.boundingBox?.takeUnless { it.isEmpty }?.let { OcrItem(line.text, Bounds(it.left, it.top, it.right, it.bottom)) } }
-                    })
-                    recognizer.close()
-                }
-                .addOnFailureListener {
-                    if (continuation.isActive) continuation.resume(emptyList())
-                    recognizer.close()
-                }
+    private suspend fun recognizeText(image: ByteArray, screen: CompressedScreen): List<OcrItem> {
+        val bitmap = runCatching { BitmapFactory.decodeByteArray(image, 0, image.size) }.getOrNull() ?: return emptyList()
+        return try {
+            ScreenOcr.recognize(bitmap).map { OcrItem(it.text, it.bounds) }
+        } finally {
+            bitmap.recycle()
         }
+    }
 
     private suspend fun analyzeCanvas(args: JsonObject): ToolResult {
         if (!screenshots) return error("analyze_canvas needs screenshots enabled in Settings; use get_screen for text-only view")
@@ -1221,6 +1172,35 @@ class ToolExecutor(
         return ToolResult(output, afterScreen, afterImage, null)
     }
 
+    private suspend fun refineGrid(args: JsonObject): ToolResult {
+        val prior = gridReference ?: throw ArgException("no active grid; call get_screen with grid=true")
+        val now = refresh()
+        if (args.requireStr("grid_id") != prior.id) throw ArgException("stale grid_id; use the latest grid_id")
+        if (ScreenJournal.fingerprint(now) != prior.fingerprint || now.displayWidth != prior.width || now.displayHeight != prior.height) {
+            gridReference = null
+            return screenResult("STOPPED: screen changed; request a new grid. Nothing was done.", now)
+        }
+        val refined = prior.grid.refine(args.requireStr("cell"))
+        val next = GridReference("grid-${++gridSequence}", refined, prior.fingerprint, prior.width, prior.height)
+        gridReference = next
+        return screenResult("GRID ${next.id}: refined ${args.requireStr("cell")} into a 3 by 3 subdivision.", now)
+    }
+
+    private suspend fun tapGrid(args: JsonObject): ToolResult {
+        val prior = gridReference ?: throw ArgException("no active grid; call get_screen with grid=true")
+        val now = refresh()
+        if (args.requireStr("grid_id") != prior.id) throw ArgException("stale grid_id; use the latest grid_id")
+        if (ScreenJournal.fingerprint(now) != prior.fingerprint || now.displayWidth != prior.width || now.displayHeight != prior.height) {
+            gridReference = null
+            return screenResult("STOPPED: screen changed; request a new grid. Nothing was done.", now)
+        }
+        val (x, y) = prior.grid.center(args.requireStr("cell"))
+        if (allowed("tap", null, now, args, x to y) == Gate.DENIED) return ToolResult("Tap declined.", now, null, null, deviceTool = true)
+        if (!device.tap(x, y)) throw StepFail("grid tap failed")
+        gridReference = null
+        return settled("Tapped ${args.requireStr("cell")} at ($x, $y).", "tap", now)
+    }
+
     private suspend fun screenshotTool(): ToolResult {
         if (!screenshots) return error("screenshots are off in settings (text only); use get_screen")
         val (screen, shot) = checkedScreen(readNow(), Capture.PLAIN)
@@ -1301,8 +1281,14 @@ class ToolExecutor(
     private suspend fun screenResult(head: String, screen: CompressedScreen): ToolResult {
         val prefix = if (head.isEmpty()) "# Screen\n" else "$head\n\n# Screen\n"
         return try {
-            val (visible, image) = checkedScreen(screen, if (screenshots) Capture.MARKED else Capture.PROBE)
-            ToolResult(prefix + visible.text, visible, image, null)
+            // Text-only still performs local OCR on-device. The bitmap is discarded here and is never attached
+            // to the model request; only recognized strings are returned alongside the accessibility tree.
+            val (visible, image) = checkedScreen(screen, if (screenshots) Capture.MARKED else Capture.PLAIN)
+            val localText = if (!screenshots && image != null) {
+                recognizeText(image, visible).map { it.text.trim() }.filter { it.isNotEmpty() }.distinct()
+            } else emptyList()
+            val ocrSection = if (localText.isEmpty()) "" else "\n\n# Locally recognized screen text (image not sent)\n" + localText.joinToString("\n")
+            ToolResult(prefix + visible.text + ocrSection, visible, if (screenshots) image else null, null)
         } catch (e: WithheldScreen) {
             withheldResult(prefix, e.screen)
         }
@@ -1314,7 +1300,14 @@ class ToolExecutor(
      */
     private suspend fun markedScreenshot(screen: CompressedScreen): ByteArray? {
         val start = System.nanoTime()
-        return device.markedScreenshot(marks(screen)).also { clock.shot(sinceMs(start)) }
+        val grid = gridReference?.takeIf { it.fingerprint == ScreenJournal.fingerprint(screen) && it.width == screen.displayWidth && it.height == screen.displayHeight }?.grid
+        val imageMarks = if (grid == null) marks(screen) else grid.labels().mapIndexed { index, label ->
+            val col = index % grid.columns
+            val row = index / grid.columns
+            val first = grid.cellBounds(label)
+            ScreenMark(index, first, label)
+        }
+        return device.markedScreenshot(imageMarks).also { clock.shot(sinceMs(start)) }
     }
 
     /** The elements a marked screenshot tags: the actionable ones, or every listed one on a screen with none. */
@@ -1430,10 +1423,6 @@ class ToolExecutor(
         /** Whitespace collapsed to single spaces, trimmed, lower case (comparing sent text with the user's words). */
         private fun norm(s: String) = s.replace(Regex("\\s+"), " ").trim().lowercase()
 
-        /** Delete verbs in the user's own words (normalized, see [norm]) that make a DELETE skippable ([userAskedDelete]). */
-        private val DELETE_VERBS_CJK = listOf("삭제", "지워", "지우", "제거", "없애", "빼줘", "빼 줘", "削除", "删除", "刪除")
-        private val DELETE_VERBS_EN = Regex("""(?<![a-z])(?:delete|remove|erase|clear)""")
-
         /** A phone number as people write it inside a sentence: digits with spaces, dashes, dots or brackets between them. */
         private val NUMBER_TOKEN = Regex("""\+?[0-9][0-9 ().\-]*[0-9]""")
 
@@ -1499,13 +1488,6 @@ class ToolExecutor(
         private val TIMER_WORDS_CJK = listOf("타이머", "タイマー", "计时", "計時", "定时", "倒计时")
         private val TIMER_WORDS_EN = Regex("""(?<![a-z])(?:timers?|countdown)(?![a-z])""")
 
-        /** Words for "all / many" in the user's request that make a delete bulk ([userAskedBulkDelete]). */
-        private val BULK_WORDS_CJK = listOf(
-            "전부", "모두", "모든", "싹 ", "싹다", "다 지", "다 삭제", "다 없애", "다 제거", "다 빼", "다지워", "다삭제",
-            "全部", "すべて", "全て", "所有",
-        )
-        private val BULK_WORDS_EN = Regex("""(?<![a-z])(?:all|every|everything|each)(?![a-z])""")
-
         private val SENSITIVE_FIELD = Regex(
             """카드\s*번호|주민\s*(등록)?\s*번호|보안\s*코드|외국인\s*등록\s*번호|(?<![a-z])(cvc|cvv|card[\s_-]*(number|no)|security[\s_-]*code|ssn)(?![a-z])""",
         )
@@ -1530,14 +1512,15 @@ class ToolExecutor(
         private const val STALE = "the screen changed since you read it, so element numbers are stale; choose again on the screen below."
         private val TWO_FINGER_TOOLS = setOf("rotate", "two_finger_swipe")
         private val COORDINATE_GESTURES = setOf("swipe", "pinch", "zoom_in", "zoom_out", "drag", "spread_tap", "tap_and_verify") + TWO_FINGER_TOOLS
-        private val SCREEN_TOOLS = setOf("tap", "long_press", "type_text", "scroll", "batch", "analyze_canvas", "tap_and_verify") + COORDINATE_GESTURES
+        private val SCREEN_TOOLS = setOf("tap", "long_press", "type_text", "scroll", "batch", "analyze_canvas", "tap_and_verify", "refine_grid", "tap_grid") + COORDINATE_GESTURES
         /** Tools that act on or read the phone screen; their results carry deviceTool=true. */
         val DEVICE_TOOLS: Set<String> = setOf(
             "tap", "long_press", "type_text", "scroll", "swipe", "pinch", "zoom_in", "zoom_out", "drag", "spread_tap", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "batch",
-            "get_screen", "screenshot", "analyze_canvas", "tap_and_verify", "wait", "open_route",
+            "get_screen", "screenshot", "analyze_canvas", "tap_and_verify", "tap_grid", "refine_grid", "wait", "open_route",
         )
         /** Screen capture is disabled in the Text-only mode, so model tool calls cannot request a fresh screen. */
-        private val SCREEN_CAPTURE_TOOLS = setOf("get_screen", "screenshot", "analyze_canvas", "tap_and_verify")
+        // get_screen stays available in Text only: its image is OCRed locally and discarded, never sent to the model.
+        private val SCREEN_CAPTURE_TOOLS = setOf("screenshot", "analyze_canvas", "tap_and_verify", "refine_grid", "tap_grid")
         /** Screen control is a strict deny-by-default gate for every screen module tool except list_apps. */
         private val SCREEN_CONTROL_TOOLS: Set<String> = DEVICE_TOOLS + setOf("delegate")
         /** How long a batch step's target label may take to appear, and how often the screen is re-read. */
