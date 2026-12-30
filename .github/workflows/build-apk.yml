@@ -87,13 +87,53 @@ jobs:
             --tests 'com.phoneuse.app.AgentEventReducerTest' \
             --no-daemon --max-workers=1 --stacktrace
 
+      - name: Diagnose build environment
+        shell: bash
+        run: |
+          {
+            echo "## Environment"
+            echo "- PWD: $(pwd)"
+            echo "- HEAD: $(git rev-parse HEAD)"
+            echo "- HEAD subject: $(git log -1 --pretty=%s)"
+            echo "- ANDROID_HOME: ${ANDROID_HOME:-<unset>}"
+            echo "- ANDROID_SDK_ROOT: ${ANDROID_SDK_ROOT:-<unset>}"
+            echo "- JAVA_HOME: ${JAVA_HOME:-<unset>}"
+            echo "- section input: ${{ inputs.section }}"
+            echo "- scripts: $(ls -l scripts/build-ab-apk.sh 2>&1)"
+            echo "- gradlew: $(ls -l gradlew 2>&1)"
+            echo "- wrapper jar: $(ls -l gradle/wrapper/gradle-wrapper.jar 2>&1)"
+            echo "- section commits present:"
+            git cat-file -t 31d08c3 2>&1 || true
+            git cat-file -t d755698 2>&1 || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          ./gradlew --version || true
+
       - name: Build isolated side-by-side APK(s)
         shell: bash
         run: |
+          set -o pipefail
           if [[ "${{ inputs.section }}" == 'all' ]]; then
-            ./scripts/build-ab-apk.sh --all ab-apks
+            ./scripts/build-ab-apk.sh --all ab-apks 2>&1 | tee /tmp/ab-build.log
           else
-            ./scripts/build-ab-apk.sh "${{ inputs.section }}" ab-apks
+            ./scripts/build-ab-apk.sh "${{ inputs.section }}" ab-apks 2>&1 | tee /tmp/ab-build.log
+          fi
+          rc="${PIPESTATUS[0]}"
+          if [[ "$rc" -ne 0 ]]; then
+            detail="$(awk '/^\* What went wrong:/{capture=1; next} capture && /^\* Try:/{exit} capture && /^BUILD FAILED/{exit} capture {print; if (++n == 20) exit}' /tmp/ab-build.log | tr '\n' ' ' | cut -c1-1500)"
+            [[ -n "$detail" ]] || detail="$(tail -n 25 /tmp/ab-build.log | tr '\n' ' ' | cut -c1-1500)"
+            printf '::error title=AB build failure (exit %s)::%s\n' "$rc" "$detail"
+            exit "$rc"
+          fi
+
+      - name: Publish build failure details
+        if: failure()
+        shell: bash
+        run: |
+          if [[ -f /tmp/ab-build.log ]]; then
+            echo '### Last lines of the A/B build log'
+            echo '```'
+            tail -n 40 /tmp/ab-build.log
+            echo '```'
           fi
 
       - name: Verify package identity, ZIP integrity, and signature
