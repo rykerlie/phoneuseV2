@@ -139,7 +139,7 @@ class ToolExecutorTest {
         val sparse = snap("A")
         val ex = ToolExecutor(FakeDeviceController(listOf(sparse, sparse)), FakeUserGate(), screenshots = false)
         assertNull(ex.observe().screenshot)
-        assertTrue(ex.execute(call("screenshot", "{}"), null).output.contains("screen capture is off"))
+        assertTrue(ex.execute(call("screenshot", "{}"), null).output.contains("requires screenshots"))
     }
 
     @Test fun suggestedRunIsTaintedFromItsFirstStep() = runTest {
@@ -1719,4 +1719,51 @@ class ToolExecutorTest {
         assertEquals(2, ToolExecutor.findLabel("최근", screen))
         assertNull(ToolExecutor.findLabel("장바구니", screen))
     }
+
+    @Test fun textOnlyRejectsCoordinateTapAndScrollWithoutIndex() = runTest {
+        val dev = FakeDeviceController(listOf(base))
+        val ex = ToolExecutor(dev, FakeUserGate(), screenshots = false)
+        val point = ex.execute(call("tap", """{"x":200,"y":130}"""), screenOf(base))
+        val scroll = ex.execute(call("scroll", """{"direction":"down"}"""), screenOf(base))
+        val typing = ex.execute(call("type_text", """{"text":"x"}"""), screenOf(base))
+        assertTrue(point.output, point.output.contains("rejects coordinates"))
+        assertTrue(scroll.output, scroll.output.contains("requires an element index"))
+        assertTrue(typing.output, typing.output.contains("requires an element index"))
+        assertTrue(dev.calls.none { it.startsWith("tap(") || it.startsWith("scroll(") || it.startsWith("setText(") })
+    }
+
+    @Test fun textOnlyNoEffectFeedbackIncludesTransientToastText() = runTest {
+        val page = snap("Wireless debugging").copy(transientMessages = listOf("Connect to a Wi-Fi network"))
+        val dev = FakeDeviceController(listOf(page))
+        val ex = ToolExecutor(dev, FakeUserGate(), screenshots = false)
+        val seen = ex.observe()
+        assertTrue(seen.output, seen.output.contains("Recent transient app messages"))
+        val result = ex.execute(call("tap", """{"index":0}"""), seen.screen)
+        assertTrue(result.output, result.output.contains("Recent transient message: Connect to a Wi-Fi network"))
+        assertNull(result.screenshot)
+    }
+
+    @Test fun textOnlyTypesIntoIndexedEditTextAndScrollsIndexedContainer() = runTest {
+        val field = UiNode(0, listOf(0), "android.widget.EditText", null, null, "Search", null,
+            Bounds(100, 100, 400, 180), editable = true, focused = true)
+        val list = UiNode(0, listOf(1), "androidx.recyclerview.widget.RecyclerView", null, null, null, null,
+            Bounds(0, 300, 1080, 2200), scrollable = true)
+        val page = ScreenSnapshot("com.app", 1080, 2400, listOf(field, list))
+        val dev = FakeDeviceController(listOf(page))
+        val ex = ToolExecutor(dev, FakeUserGate(), screenshots = false)
+        val seen = ex.observe()
+        assertNull(seen.screenshot)
+        assertTrue(seen.output, seen.output.contains("[0] EditText"))
+        ex.execute(call("type_text", """{"index":0,"text":"cats"}"""), seen.screen)
+        ex.execute(call("scroll", """{"index":1,"direction":"down"}"""), seen.screen)
+        assertEquals("Search", dev.setTextNodes.single().hint)
+        assertTrue(dev.calls.any { it == "scroll(node,down)" })
+        val unchanged = ex.execute(call("tap", """{"index":0}"""), seen.screen)
+        assertTrue(unchanged.output, unchanged.output.contains("had no effect"))
+        assertNull(unchanged.screenshot)
+        ex.execute(call("tap", """{"index":0}"""), seen.screen)
+        val forcedChoice = ex.execute(call("tap", """{"index":0}"""), seen.screen)
+        assertTrue(forcedChoice.output, forcedChoice.output.contains("already had no effect twice"))
+    }
+
 }

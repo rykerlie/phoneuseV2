@@ -60,6 +60,29 @@ data class UiNode(
     val isActionable: Boolean get() = clickable || longClickable || editable || scrollable || checkable
 }
 
+enum class UiElementSource { A11Y, OCR }
+
+data class UiElement(
+    val id: Int,
+    val source: UiElementSource,
+    val text: String,
+    val contentDescription: String?,
+    val hint: String?,
+    val className: String,
+    val bounds: Bounds,
+    val normalizedBounds: Bounds,
+    val clickable: Boolean,
+    val longClickable: Boolean,
+    val enabled: Boolean,
+    val focused: Boolean,
+    val checked: Boolean,
+    val selected: Boolean,
+    val scrollable: Boolean,
+    val parentText: String?,
+    val isIconOnly: Boolean,
+    val node: UiNode,
+)
+
 
 data class ScreenSnapshot(
     val packageName: String?,
@@ -77,6 +100,8 @@ data class ScreenSnapshot(
     val activeIsSystem: Boolean = false,
     /** The read stopped early (its time ran out or the tree was huge): later parts of the tree are missing. */
     val truncated: Boolean = false,
+    /** Recent short-lived accessibility announcements (Toast/validation messages), keyed to this screen's app. */
+    val transientMessages: List<String> = emptyList(),
 ) {
     /** The roots of application windows (not system UI). */
     val appRoots: List<UiNode> get() = roots.filter { it.windowId !in systemWindowIds }

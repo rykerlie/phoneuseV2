@@ -21,6 +21,10 @@ class CompressedScreen(
     val captureBlocked: Boolean = false,
     /** The app's own activity is foreground; its OCR must never be mistaken for the user's target app. */
     val ownAppInFront: Boolean = false,
+    /** Unified zero-based text-only element list; absent in screenshot mode. */
+    val uiElements: Map<Int, UiElement> = emptyMap(),
+    /** Recent transient accessibility messages for this app, retained briefly across screen reads. */
+    val transientMessages: List<String> = emptyList(),
 ) {
     /** Where to touch element [index]: the centre of its bounds clipped to the display. */
     fun tapPoint(index: Int): Pair<Int, Int> {
@@ -63,10 +67,15 @@ object TreeCompressor {
         }
         val omitted = entries.size - shown.size
         if (omitted > 0) sb.append("\n... ($omitted more elements omitted)")
+        if (!s.ownAppInFront && s.transientMessages.isNotEmpty()) {
+            sb.append("\nRecent transient app messages (may disappear quickly):")
+            s.transientMessages.forEach { message -> sb.append("\n- ").append(message) }
+        }
         return CompressedScreen(
             sb.toString(), elements, labels, s.packageName, fullLabels, s.displayWidth, s.displayHeight, s.density,
             continues,
             ownAppInFront = s.ownAppInFront,
+            transientMessages = s.transientMessages,
         )
     }
 
