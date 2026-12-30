@@ -114,18 +114,28 @@ jobs:
           set +e
           set -o pipefail
           if [[ "${{ inputs.section }}" == 'all' ]]; then
-            ./scripts/build-ab-apk.sh --all ab-apks 2>&1 | tee /tmp/ab-build.log
+            SECTIONS=(S0 S1 S2 S3 S4 S5 S6 S7 S8 S9 S10)
           else
-            ./scripts/build-ab-apk.sh "${{ inputs.section }}" ab-apks 2>&1 | tee /tmp/ab-build.log
+            SECTIONS=("${{ inputs.section }}")
           fi
-          rc="${PIPESTATUS[0]}"
-          if [[ "$rc" -ne 0 ]]; then
-            detail="$(awk '/^\* What went wrong:/{capture=1; next} capture && /^\* Try:/{exit} capture && /^BUILD FAILED/{exit} capture {print; if (++n == 20) exit}' /tmp/ab-build.log | tr '\n' ' ' | cut -c1-1200)"
-            if [[ -z "$detail" ]]; then
-              detail="$(tail -n 20 /tmp/ab-build.log | tr '\n' ' ' | cut -c1-1200)"
+          mkdir -p ab-apks
+          failed=()
+          for sec in "${SECTIONS[@]}"; do
+            echo "### Building $sec"
+            ./scripts/build-ab-apk.sh "$sec" ab-apks 2>&1 | tee "/tmp/ab-$sec.log"
+            rc="${PIPESTATUS[0]}"
+            if [[ "$rc" -ne 0 ]]; then
+              failed+=("$sec (exit $rc)")
+              cause="$(grep -hE 'Caused by|is defined multiple times|Missing class|DexArchiveMergerException|CompilationError|error: ' "/tmp/ab-$sec.log" | tail -n 6 | tr '\n' ' ' | cut -c1-900)"
+              [[ -n "$cause" ]] || cause="$(tail -n 15 "/tmp/ab-$sec.log" | tr '\n' ' ' | cut -c1-900)"
+              printf '::error title=AB build failure %s::%s\n' "$sec" "$cause"
+            else
+              echo "::notice title=AB build ok::$sec"
             fi
-            printf '::error title=AB build failure (exit %s)::%s\n' "$rc" "$detail"
-            exit "$rc"
+          done
+          if ((${#failed[@]} > 0)); then
+            printf '::error title=AB sections failed::%s\n' "${failed[*]}"
+            exit 1
           fi
 
       - name: Publish build failure details
@@ -133,12 +143,12 @@ jobs:
         shell: bash
         run: |
           set +e
-          if [[ -f /tmp/ab-build.log ]]; then
-            echo "::error title=AB log tail::$(tail -n 12 /tmp/ab-build.log | tr '\n' ' ' | cut -c1-1200)"
-            echo "::error title=AB log head::$(head -n 25 /tmp/ab-build.log | tr '\n' ' ' | cut -c1-1200)"
-          else
-            echo "::error title=AB log missing::no /tmp/ab-build.log was produced"
-          fi
+          for log in /tmp/ab-S*.log; do
+            [[ -f "$log" ]] || continue
+            if grep -q 'BUILD FAILED' "$log"; then
+              echo "::error title=AB failing tail::$(tail -n 8 "$log" | tr '\n' ' ' | cut -c1-900)"
+            fi
+          done
           exit 0
 
       - name: Verify package identity, ZIP integrity, and signature

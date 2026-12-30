@@ -96,7 +96,7 @@ build_one() {
   echo "=== Building $sec ($commit) -> com.phoneuse.rebuild.$(echo "$sec" | tr '[:upper:]' '[:lower:]') ==="
   git -C "$REPO_ROOT" archive "$commit" | tar -x -C "$work"
   patch_section "$work" "$sec"
-  (cd "$work" && ./gradlew assembleDebug --no-daemon --max-workers=1)
+  (cd "$work" && ./gradlew assembleDebug --no-daemon --max-workers=1 --stacktrace)
   mkdir -p "$out"
   cp "$work/app/build/outputs/apk/debug/app-debug.apk" "$out/rebuild-$sec.apk"
   echo "WROTE $out/rebuild-$sec.apk (package com.phoneuse.rebuild.$(echo "$sec" | tr '[:upper:]' '[:lower:]'))"
