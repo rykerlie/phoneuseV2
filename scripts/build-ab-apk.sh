@@ -36,6 +36,22 @@ def sub(path, pairs):
         s = s2
     open(p, "w").write(s)
 
+def ensure_buildconfig_import(path):
+    """BuildConfig lives in the namespace package (com.phoneuse), so files in
+    sub-packages need an explicit import before the patched constant compiles."""
+    p = os.path.join(work, path)
+    if not os.path.isfile(p): return
+    s = open(p).read()
+    if "import com.phoneuse.BuildConfig" in s: return
+    lines = s.split("\n")
+    for i, line in enumerate(lines):
+        if line.startswith("package "):
+            lines.insert(i + 1, "\nimport com.phoneuse.BuildConfig")
+            break
+    else:
+        lines.insert(0, "import com.phoneuse.BuildConfig")
+    open(p, "w").write("\n".join(lines))
+
 sub("app/build.gradle.kts", [
     (r'applicationId = "com\.phoneuse"', f'applicationId = "{app_id}"'),
     (r'versionCode = \d+', f'versionCode = {100 + num}'),
@@ -61,6 +77,14 @@ sub("app/src/main/java/com/phoneuse/service/AccessibilityTreeReader.kt", [
 sub("app/src/main/java/com/phoneuse/service/IdleWaiter.kt", [
     (r'private const val OWN_PACKAGE = "com\.phoneuse"', 'private val OWN_PACKAGE: String = BuildConfig.APPLICATION_ID'),
 ])
+for _f in (
+    "app/src/main/java/com/phoneuse/agent/AgentLoop.kt",
+    "app/src/main/java/com/phoneuse/agent/RiskJudge.kt",
+    "app/src/main/java/com/phoneuse/routine/RoutineEngine.kt",
+    "app/src/main/java/com/phoneuse/service/AccessibilityTreeReader.kt",
+    "app/src/main/java/com/phoneuse/service/IdleWaiter.kt",
+):
+    ensure_buildconfig_import(_f)
 PY
 }
 
