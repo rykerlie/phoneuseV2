@@ -164,6 +164,9 @@ class SettingsStore internal constructor(
      */
     val riskJudge: Flow<Boolean> = store.data.map { it[RISK_JUDGE] ?: true }
 
+    /** Settings "Screen control": false strips every screen-reading/acting tool from the model's list (see ScreenGate). */
+    val screenControl: Flow<Boolean> = store.data.map { it[SCREEN_CONTROL] ?: true }
+
     /** Settings "알림 내용 분석": notification text goes to the model to sort payments, parcels and replies (on by default). */
     val understandNotifications: Flow<Boolean> = store.data.map { it[UNDERSTAND_NOTIFICATIONS] ?: true }
 
@@ -336,6 +339,10 @@ class SettingsStore internal constructor(
         store.edit { it[RISK_JUDGE] = v }
     }
 
+    suspend fun setScreenControl(v: Boolean) {
+        store.edit { it[SCREEN_CONTROL] = v }
+    }
+
     suspend fun setMemoryEnabled(v: Boolean) {
         store.edit { it[MEMORY_ON] = v }
     }
@@ -481,6 +488,7 @@ class SettingsStore internal constructor(
         private val RETENTION = intPreferencesKey("retention_days")
         private val CONFIRM_SEND = booleanPreferencesKey("confirm_send")
         private val RISK_JUDGE = booleanPreferencesKey("risk_judge")
+        private val SCREEN_CONTROL = booleanPreferencesKey("screen_control")
         private val UNDERSTAND_NOTIFICATIONS = booleanPreferencesKey("understand_notifications")
         private val UNDERSTAND_NOTICE = booleanPreferencesKey("understand_notice_shown")
         private val ASSIST_ACTION = stringPreferencesKey("assist_action")

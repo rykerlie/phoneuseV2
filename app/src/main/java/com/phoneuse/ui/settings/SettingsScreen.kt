@@ -151,6 +151,7 @@ fun SettingsScreen(
     theme: ThemeMode,
     resumeTick: Int,
     webSearch: Boolean,
+    screenControl: Boolean,
     memory: MemorySettings,
     onAccountChanged: () -> Unit,
     onOpenModelSheet: () -> Unit,
@@ -249,6 +250,7 @@ fun SettingsScreen(
                 if (ModelProviders.supportsFast(account.mode)) SwitchRow(FAST_MODE_LABEL, tr("Faster answers, uses your plan or credits faster", "답이 빨라지고 요금제나 크레딧을 더 빨리 써요"), fast) { v -> scope.launch { settings.setFastMode(v) } }
                 ValueRow(REASONING_EFFORT_LABEL, EFFORT_OPTIONS.first { it.first == effort }.second, onClick = onOpenModelSheet)
                 SwitchRow(tr("Web search", "웹 검색"), tr("Looks things up on the web when needed and shows sources", "필요하면 웹에서 찾아보고 출처를 보여줘요"), webSearch) { v -> scope.launch { settings.setWebSearch(v) } }
+                SwitchRow(tr("Screen control", "화면 제어"), tr("Lets the AI read and control what is on your screen", "AI가 화면을 읽고 조작하는 것을 허용"), screenControl) { v -> scope.launch { settings.setScreenControl(v) } }
                 SubRow(tr("Tone and name", "말투와 호칭"), styleSummary(memory.personalization), onClick = { styleDialog = true })
                 SubRow(
                     tr("Tell me about you", "나에 대해 알려주기"),

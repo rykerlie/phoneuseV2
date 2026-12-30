@@ -34,6 +34,8 @@
         android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
     <uses-permission android:name="android.permission.SET_WALLPAPER" />
+    <!-- Our fork's run_command: drive Termux's RunCommandService (granted per install, checked per call). -->
+    <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
     <!-- Routines: alarms and geofences are set again after a reboot. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Place routines (geofences); asked for separately after location, only when a place routine is made. -->
@@ -137,6 +139,10 @@
         <!-- Settings "오늘 요약 받기": the daily summary alarm. -->
         <receiver
             android:name=".app.DailySummaryReceiver"
+            android:exported="false" />
+        <!-- Our fork's run_command: Termux delivers the result Bundle here (self-sent PendingIntent). -->
+        <receiver
+            android:name=".agent.TermuxResultReceiver"
             android:exported="false" />
 
         <!-- Notification history for the digest; runs only once the user grants notification access. -->

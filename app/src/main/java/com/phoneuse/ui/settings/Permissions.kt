@@ -1,12 +1,14 @@
 package com.phoneuse.ui.settings
 
 import com.phoneuse.i18n.tr
+import android.app.Activity
 import android.app.NotificationManager
 import android.app.role.RoleManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Environment
 import android.os.PowerManager
@@ -15,7 +17,7 @@ import android.widget.Toast
 import com.phoneuse.phone.PhoneUseNotificationListener
 import com.phoneuse.service.PhoneUseAccessibilityService
 
-enum class PermissionKey { ACCESSIBILITY, ALL_FILES, NOTIFICATIONS, NOTIFICATION_ACCESS, ASSISTANT, BATTERY }
+enum class PermissionKey { ACCESSIBILITY, ALL_FILES, NOTIFICATIONS, NOTIFICATION_ACCESS, ASSISTANT, BATTERY, TERMUX }
 
 data class PermissionStatus(
     val key: PermissionKey,
@@ -56,6 +58,11 @@ object Permissions {
             context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName) == true,
             null,
         )
+        PermissionKey.TERMUX -> PermissionStatus(
+            key, tr("Terminal (Termux)", "터미널 (Termux)"), tr("Lets the AI run shell commands", "AI가 셸 명령을 실행할 수 있게 해요"),
+            context.checkSelfPermission("com.termux.permission.RUN_COMMAND") == PackageManager.PERMISSION_GRANTED,
+            tr("Tap to allow. Termux itself must be installed (F-Droid).", "탭해서 허용하세요. Termux가 설치되어 있어야 해요 (F-Droid)."),
+        )
     }
 
     private fun accessibilityOn(context: Context): Boolean {
@@ -72,6 +79,15 @@ object Permissions {
 
     /** Opens the system screen for [key]; the first intent that resolves wins. */
     fun open(context: Context, key: PermissionKey) {
+        // The Termux grant is a runtime dialog, not a settings screen: one tap here pops the system prompt.
+        if (key == PermissionKey.TERMUX) {
+            if (context is Activity) {
+                context.requestPermissions(arrayOf("com.termux.permission.RUN_COMMAND"), TERMUX_REQUEST)
+            } else {
+                Toast.makeText(context, tr("Open this from the app itself", "앱 안에서 열어 주세요"), Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         val pkg = Uri.parse("package:${context.packageName}")
         val candidates = when (key) {
             PermissionKey.ACCESSIBILITY -> listOf(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -111,4 +127,6 @@ object Permissions {
         }
         Toast.makeText(context, tr("Couldn't open the settings screen", "설정 화면을 열 수 없어요"), Toast.LENGTH_SHORT).show()
     }
+
+    private const val TERMUX_REQUEST = 4431
 }

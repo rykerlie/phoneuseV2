@@ -42,6 +42,8 @@ data class ToolResult(
     val remembered: MemoryRef? = null,
     /** A memory forget removed; the reply shows "잊었어요 · <text> [되돌리기]" for it. */
     val forgotten: ForgottenMemory? = null,
+    /** Rendered local document pages to include as image parts in the next model request. */
+    val modelImages: List<InputItem.UserImage> = emptyList(),
 )
 
 /** Malformed or missing arguments; reported as "ERROR: invalid arguments: ...". */
@@ -92,6 +94,8 @@ class ToolExecutor(
     private val inlineRisk: Boolean = false,
     /** Builds the run's tool modules; tests may add one (see [ToolRegistry] for adding a module for real). */
     registry: (ToolDeps) -> List<ToolModule> = ToolRegistry::modules,
+    /** Settings "Screen control": false leaves the screen tools out of the offered list (see [ScreenGate]). */
+    private val screenControl: Boolean = true,
 ) {
     /**
      * The gate for every confirmation the setting may skip; send_sms keeps [gate] (it always asks). Decided at each
@@ -221,7 +225,8 @@ class ToolExecutor(
     private val modules: List<ToolModule> = registry(
         ToolDeps(
             device, gate, confirming, files, memory, phone, messaging, routines, connectors,
-            runTainted = { runThirdParty }, historyTainted = historyTainted, screen = ScreenModule(), context = appContext,
+            runTainted = { runThirdParty }, historyTainted = historyTainted,
+            screen = if (screenControl) ScreenModule() else ScreenGate(ScreenModule()), context = appContext,
             userFixedSend = ::userFixedSend, userAskedDelete = ::userAskedDelete,
             userAskedCall = ::userAskedCall, userAskedAlarm = ::userAskedAlarm, userAskedTimer = ::userAskedTimer,
             userGaveContact = ::userGaveContact,
@@ -288,6 +293,10 @@ class ToolExecutor(
 
     private suspend fun executeInner(call: InputItem.FunctionCall, current: CompressedScreen?): ToolResult =
         try {
+            // Enforce before argument parsing, screen refreshes, or dispatch; even a stale/malicious tool call
+            // must not read or act on the screen when the user disabled screen control.
+            if (!screenControl && call.name in SCREEN_CONTROL_TOOLS) return error("screen control is off in Settings")
+            if (!screenshots && call.name in SCREEN_CAPTURE_TOOLS) return error("screen capture is off in Settings")
             if (current != null && call.name in SCREEN_TOOLS && interruptedSinceRead()) return interrupted()
             val args = parseArgs(call.argumentsJson)
             if (call.name in TWO_FINGER_TOOLS) checkGestureTarget(args)
@@ -340,8 +349,27 @@ class ToolExecutor(
      * The screen tools. They stay in the executor because they share its screen state: the last read and its
      * interruption count, the element a step acted on, the app last launched and the settle after each step.
      */
+    /**
+     * Settings "Screen control" off: only list_apps remains from the screen module. Screen reads, waits, app launches,
+     * URI launches and gestures are omitted from the model's tool list and refused if a stale call still arrives.
+     */
+    private class ScreenGate(private val inner: ToolModule) : ToolModule {
+        override val specs: List<ToolSpec> get() = inner.specs
+        override val offered: Set<String> = KEEP
+        override val userText: Set<String> get() = inner.userText
+        override suspend fun run(name: String, args: JsonObject, context: ToolContext): ToolResult =
+            if (name in KEEP) inner.run(name, args, context)
+            else ToolResult("ERROR: screen control is off in Settings.", null, null, null)
+
+        companion object {
+            private val KEEP = setOf("list_apps")
+        }
+    }
+
     private inner class ScreenModule : ToolModule {
         override val specs: List<ToolSpec> get() = ScreenToolSpecs.all
+        override val offered: Set<String>
+            get() = if (screenshots) super.offered else specs.mapTo(HashSet()) { it.name } - SCREEN_CAPTURE_TOOLS
 
         override suspend fun run(name: String, args: JsonObject, context: ToolContext): ToolResult {
             val current = context.screen
@@ -1266,6 +1294,10 @@ class ToolExecutor(
             "tap", "long_press", "type_text", "scroll", "swipe", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "batch",
             "get_screen", "screenshot", "wait", "open_route",
         )
+        /** Screen capture is disabled in the Text-only mode, so model tool calls cannot request a fresh screen. */
+        private val SCREEN_CAPTURE_TOOLS = setOf("get_screen", "screenshot")
+        /** Screen control is a strict deny-by-default gate for every screen module tool except list_apps. */
+        private val SCREEN_CONTROL_TOOLS: Set<String> = DEVICE_TOOLS + setOf("delegate")
         /** How long a batch step's target label may take to appear, and how often the screen is re-read. */
         const val TARGET_WAIT_MS = 3000L
         const val TARGET_POLL_MS = 150L

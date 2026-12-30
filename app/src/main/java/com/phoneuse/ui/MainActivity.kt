@@ -468,6 +468,7 @@ private fun AppRoot(
         }
     }
     val webSearch by settings.webSearch.collectAsState(true)
+    val screenControl by settings.screenControl.collectAsState(true)
     val memoryOn by settings.memoryEnabled.collectAsState(true)
     val autoRemember by settings.autoRemember.collectAsState(true)
     val personalization by settings.personalization.collectAsState(Personalization())
@@ -671,6 +672,7 @@ private fun AppRoot(
             theme = theme,
             resumeTick = resumeTick,
             webSearch = webSearch,
+            screenControl = screenControl,
             memory = MemorySettings(memoryOn, autoRemember, memories?.size ?: 0, personalization),
             onAccountChanged = { accountVersion++ },
             onOpenModelSheet = { sheetOpen = true },
