@@ -1,6 +1,7 @@
 package com.phoneuse.app
 
 import com.phoneuse.i18n.tr
+import android.content.ComponentName
 import android.content.Context
 import android.os.Environment
 import android.os.Handler
@@ -52,6 +53,7 @@ import com.phoneuse.phone.RunTrigger
 import com.phoneuse.model.ModelOptions
 import com.phoneuse.model.OpenAiResponsesClient
 import com.phoneuse.service.PhoneUseAccessibilityService
+import com.phoneuse.shizuku.ShizukuAccessibilityRecovery
 import com.phoneuse.ui.MainActivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -400,9 +402,17 @@ class AgentRunner(
         // while this cleanup sat at the end of the very large body, so nothing was saved, the chat never came
         // back and the running-task notification stayed.
         val st = RunState()
+        val taskStartedNs = System.nanoTime()
         try {
             runBody(st, conversationId, text, source, overlay, attachments, routine, suggested)
         } finally {
+            val taskElapsedMs = (System.nanoTime() - taskStartedNs) / 1_000_000
+            if (st.developerDiagnostics) {
+                val taskSummary = "Full task · ${taskElapsedMs}ms wall time (includes setup, screenshot/model/tool work, and finish)"
+                Log.i(TAG, taskSummary)
+                overlay.addDebugLine(taskSummary)
+                publishDiagnostic(taskSummary)
+            }
             st.watcher?.cancel()
             val runJob = currentCoroutineContext().job
             withContext(NonCancellable) {
@@ -435,22 +445,92 @@ class AgentRunner(
         // Read once: getters in this very large method trip a D8 register bug (VerifyError on device).
         val msg = RunMessages()
         val developerDiagnostics = settings.developerDiagnostics.first()
+        st.developerDiagnostics = developerDiagnostics
         val screenControlEnabled = screenAllowed && settings.screenControl.first()
+        val recoveryEnabled = settings.shizukuAccessibilityRecovery.first()
         val textOnlyMode = settings.screenContent.first() == ScreenContent.TEXT_ONLY
         _liveSteps.value = emptyList()
         _liveSearches.value = 0
         _diagnostics.value = emptyList()
         streamingDiagnosticIndex = null
 
-        // Shows the overlay; from then on, losing the accessibility service cancels the run as a failure.
+        suspend fun attemptShizukuRecovery(): String = if (!recoveryEnabled) {
+            "Recovery is not armed in OpenPhoneUse settings."
+        } else if (AccessibilityTestMode.current.skipShizukuRecoveryCall) {
+            "TEST-SKIPPED: Shizuku recovery call omitted; normal reconnect wait retained."
+        } else {
+            runCatching {
+                ShizukuAccessibilityRecovery.recoverOnce(
+                    context,
+                    ComponentName(context, PhoneUseAccessibilityService::class.java),
+                )
+            }.getOrElse { "ERROR: ${it.javaClass.simpleName}: ${it.message.orEmpty()}" }
+        }
+
+        // Shows the overlay; when it cannot bind, start the one-shot Shizuku recovery before giving up.
         suspend fun engage(): Boolean {
             if (overlay.active) return true
             val id = st.conversation ?: return false
-            if (!overlay.engage(id, tr("Start: $text", "시작: $text"))) return false
+            var engaged = overlay.engage(id, tr("Start: $text", "시작: $text"))
+            var recoveryEvidence: String? = null
+            if (!engaged && recoveryEnabled) {
+                recoveryEvidence = attemptShizukuRecovery()
+                if (recoveryEvidence.startsWith("ERROR:")) Log.w(TAG, "could not start accessibility recovery: $recoveryEvidence")
+                awaitAccessibilityReconnect(PhoneUseAccessibilityService.connected, ACCESSIBILITY_RECOVERY_WAIT_MS)
+                engaged = overlay.engage(id, tr("Start: $text", "시작: $text"))
+            }
+            if (!engaged) {
+                if (developerDiagnostics) {
+                    val snapshot = AccessibilityFaultSnapshot.capture(context, recoveryEnabled)
+                    val postWaitEvidence = if (recoveryEnabled && !AccessibilityTestMode.current.skipShizukuRecoveryCall && ShizukuAccessibilityRecovery.hasPermission()) {
+                        runCatching { ShizukuAccessibilityRecovery.captureFailureEvidence(context, ComponentName(context, PhoneUseAccessibilityService::class.java)) }
+                            .getOrElse { "ERROR: ${it.javaClass.simpleName}:${it.message.orEmpty().take(120)}" }
+                    } else "not-captured"
+                    val recovery = recoveryEvidence?.take(4_000)?.let { " · oneShotRecovery={$it}" }.orEmpty()
+                    val detail = "Accessibility unavailable before task start · $snapshot$recovery · postWaitEvidence={$postWaitEvidence}"
+                    Log.w(TAG, detail)
+                    overlay.addDebugLine(detail)
+                    publishDiagnostic(detail)
+                }
+                return false
+            }
             // A routine never turns the screen on by itself (it may fire at 3 a.m.); it only keeps a lit one on.
             awake.hold(wakeUp = source != Source.ROUTINE)
             st.watcher = scope.launch {
                 PhoneUseAccessibilityService.connected.first { !it }
+                val disconnectedAt = System.nanoTime()
+                // Attempt recovery at the actual live-connection loss; Settings alone never starts recovery.
+                val recovery = attemptShizukuRecovery()
+                if (recovery.startsWith("ERROR:")) Log.w(TAG, "could not start accessibility recovery: $recovery")
+                // One-shot Shizuku recovery may briefly rebind this service; don't cancel a task for that transition.
+                val waitMs = if (recoveryEnabled) ACCESSIBILITY_RECOVERY_WAIT_MS else ACCESSIBILITY_RECONNECT_GRACE_MS
+                val reconnected = awaitAccessibilityReconnect(PhoneUseAccessibilityService.connected, waitMs)
+                if (reconnected) {
+                    overlay.releaseNow()
+                    val recoveredMs = (System.nanoTime() - disconnectedAt) / 1_000_000
+                    val line = "Accessibility connection recovered · ${recoveredMs}ms"
+                    if (developerDiagnostics) {
+                        val snapshot = AccessibilityFaultSnapshot.capture(context, recoveryEnabled)
+                        // Include the pre/action/immediate-post Shizuku result on successful reconnects too;
+                        // otherwise the most useful evidence is lost precisely when the retry succeeds.
+                        val detail = "$line · oneShotRecovery={${recovery.take(4_000)}} · $snapshot"
+                        Log.i(TAG, detail)
+                        overlay.addDebugLine(detail)
+                        publishDiagnostic(detail)
+                    }
+                    if (engage()) return@launch
+                }
+                if (developerDiagnostics) {
+                    val snapshot = AccessibilityFaultSnapshot.capture(context, recoveryEnabled)
+                    val postWaitEvidence = if (recoveryEnabled && !AccessibilityTestMode.current.skipShizukuRecoveryCall && ShizukuAccessibilityRecovery.hasPermission()) {
+                        runCatching { ShizukuAccessibilityRecovery.captureFailureEvidence(context, ComponentName(context, PhoneUseAccessibilityService::class.java)) }
+                            .getOrElse { "ERROR: ${it.javaClass.simpleName}:${it.message.orEmpty().take(120)}" }
+                    } else "not-captured"
+                    val detail = "Accessibility failure snapshot · $snapshot · oneShotRecovery={${recovery.take(4_000)}} · postWaitEvidence={$postWaitEvidence}"
+                    Log.w(TAG, detail)
+                    overlay.addDebugLine(detail)
+                    publishDiagnostic(detail)
+                }
                 st.serviceLost.set(true)
                 st.runJob?.cancel()
             }
@@ -603,8 +683,11 @@ class AgentRunner(
                     screenshots = !textOnlyMode,
                     fixedSend = routine?.fixedSend,
                     appContext = context,
+                    http = http,
                     inlineRisk = settings.riskJudge.first(),
                     screenControl = screenControlEnabled,
+                    accessibilityReconnectWaitMs = if (recoveryEnabled) ACCESSIBILITY_RECOVERY_WAIT_MS else ACCESSIBILITY_RECONNECT_GRACE_MS,
+                    shizukuRecoveryEnabled = recoveryEnabled,
                 ).also {
                     // A suggestion's prompt came from screen text, so the run is third-party from its first step;
                     // so is a run with MCP tools, whose descriptions the server wrote (and may change any time).
@@ -811,6 +894,7 @@ class AgentRunner(
 
     /** One run's state, filled in by [runBody] and read by run()'s end; fields, not locals of the very large body. */
     private class RunState {
+        @Volatile var developerDiagnostics = false
         @Volatile var cancelled = false
         @Volatile var conversation: Long? = null
         // The assistant reply stored when the run ends; null stores nothing.
@@ -1108,6 +1192,8 @@ class AgentRunner(
 
     private companion object {
         const val TAG = "PhoneUse"
+        const val ACCESSIBILITY_RECOVERY_WAIT_MS = 25_000L
+        const val ACCESSIBILITY_RECONNECT_GRACE_MS = 1_500L
         const val PROGRESS_FIRST_MS = 2_500L
         const val PROGRESS_EVERY_MS = 1_000L
         const val RESULT_LINGER_MS = 2000L

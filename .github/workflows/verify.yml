@@ -59,6 +59,9 @@ jobs:
             --tests 'com.phoneuse.ui.chat.DeveloperDiagnosticsTest' \
             --tests 'com.phoneuse.app.ChatUserGateTest' \
             --tests 'com.phoneuse.app.LiveTextLimitTest' \
+            --tests 'com.phoneuse.app.AccessibilityReconnectTest' \
+            --tests 'com.phoneuse.agent.ReadDocumentBoundedTest' \
+            --tests 'com.phoneuse.agent.TavilySearchClientTest' \
             --tests 'com.phoneuse.ui.chat.ChatViewModelTest' \
             --no-daemon --max-workers=1 --stacktrace 2>&1 | tee /tmp/gradle-test.log
       - name: Build debug APK
@@ -66,7 +69,7 @@ jobs:
       - name: Upload installable debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: OpenPhoneUse-v0.0.33
+          name: OpenPhoneUse-v0.0.56
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14

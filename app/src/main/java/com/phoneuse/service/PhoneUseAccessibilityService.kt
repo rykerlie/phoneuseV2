@@ -54,6 +54,7 @@ class PhoneUseAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        recordLifecycle("connected")
         instance = this
         _connected.value = true
         rebuildOverlay()
@@ -89,9 +90,9 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         false
     }
 
-    /** A real framework round-trip, not just the locally cached serviceInfo flag. */
+    /** A live framework connection check. Window enumeration may be temporarily unavailable even while bound. */
     internal fun runtimeHealthProbe(): Boolean = try {
-        serviceInfo != null && windows != null
+        serviceInfo != null
     } catch (_: RuntimeException) {
         false
     }
@@ -116,7 +117,9 @@ class PhoneUseAccessibilityService : AccessibilityService() {
         val messageEvent = type == AccessibilityEvent.TYPE_ANNOUNCEMENT ||
             ((type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED || type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
                 type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) && isToastWindow)
-        if (messageEvent && e.packageName?.toString() != packageName) {
+        if (!com.phoneuse.app.AccessibilityTestMode.current.skipTransientMessageCapture &&
+            messageEvent && e.packageName?.toString() != packageName
+        ) {
             e.text.forEach { transientUiMessages.add(e.packageName?.toString(), it, SystemClock.uptimeMillis()) }
             e.contentDescription?.let { transientUiMessages.add(e.packageName?.toString(), it, SystemClock.uptimeMillis()) }
         }
@@ -161,11 +164,13 @@ class PhoneUseAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onUnbind(intent: Intent?): Boolean {
+        recordLifecycle("unbind")
         clear()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        recordLifecycle("destroy")
         clear()
         scope.cancel()
         super.onDestroy()
@@ -393,6 +398,20 @@ class PhoneUseAccessibilityService : AccessibilityService() {
 
         /** Times a connection came up (onServiceConnected on any instance); a change means a fresh token. */
         val connections = java.util.concurrent.atomic.AtomicInteger(0)
+        private val lifecycleLock = Any()
+        private val lifecycleEvents = java.util.ArrayDeque<String>()
+
+        private fun recordLifecycle(event: String) {
+            val line = "${android.os.SystemClock.elapsedRealtime()}:$event"
+            synchronized(lifecycleLock) {
+                lifecycleEvents.addLast(line)
+                while (lifecycleEvents.size > 12) lifecycleEvents.removeFirst()
+            }
+        }
+
+        internal fun lifecycleTrace(): String = synchronized(lifecycleLock) {
+            lifecycleEvents.joinToString(",").ifBlank { "no-callback-recorded" }
+        }
 
         @Volatile
         var instance: PhoneUseAccessibilityService? = null

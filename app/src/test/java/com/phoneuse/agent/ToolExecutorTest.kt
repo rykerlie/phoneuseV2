@@ -488,6 +488,40 @@ class ToolExecutorTest {
         }
     }
 
+    @Test fun unavailableScreenReportsRecoverySettingWhenNotArmed() = runTest {
+        val device = FakeDeviceController(listOf(base)).apply { unavailable = true }
+        val executor = ToolExecutor(device, FakeUserGate(), accessibilityReconnectWaitMs = 1L)
+        try {
+            executor.observe()
+            throw AssertionError("expected ServiceUnavailableException")
+        } catch (e: ServiceUnavailableException) {
+            assertTrue(e.message.orEmpty().contains("Recovery is not armed"))
+        }
+    }
+
+    @Test fun getScreenStartsRecoveryPathWhenAccessibilityIsUnavailable() = runTest {
+        val device = FakeDeviceController(listOf(base)).apply { unavailable = true }
+        val executor = ToolExecutor(device, FakeUserGate(), accessibilityReconnectWaitMs = 1L)
+        try {
+            executor.execute(call("get_screen", "{}"), null)
+            throw AssertionError("expected ServiceUnavailableException")
+        } catch (e: ServiceUnavailableException) {
+            assertTrue(e.message.orEmpty().contains("Recovery is not armed"))
+            assertTrue(e.message.orEmpty().contains("faultSnapshot={"))
+        }
+    }
+
+    @Test fun listAppsStartsRecoveryPathWhenAccessibilityIsUnavailable() = runTest {
+        val device = FakeDeviceController(listOf(base)).apply { unavailable = true }
+        val executor = ToolExecutor(device, FakeUserGate(), accessibilityReconnectWaitMs = 1L)
+        try {
+            executor.execute(call("list_apps", "{}"), null)
+            throw AssertionError("expected ServiceUnavailableException")
+        } catch (e: ServiceUnavailableException) {
+            assertTrue(e.message.orEmpty().contains("Recovery is not armed"))
+        }
+    }
+
     @Test fun otherDeviceExceptionBecomesError() = runTest {
         val (dev, _, ex) = setup()
         dev.throwOnTap = IllegalStateException("boom")

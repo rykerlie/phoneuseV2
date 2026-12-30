@@ -4,6 +4,9 @@ import com.phoneuse.i18n.tr
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import android.os.Build
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
@@ -533,11 +536,13 @@ private fun LiveAnswer(streaming: String, steps: List<StepLog>, searches: Int, d
             previousValue = value
         }
     }
-    val diagnosticContentVersion = diagnostics.sumOf { it.verbatim?.length ?: it.summary.length }
-    LaunchedEffect(streaming.length, steps.size, searches, diagnostics.size, diagnosticContentVersion, streamTruncated, followLiveTail) {
+    // The diagnostics pane owns its own scroll position; tying the parent scroll to every trace delta caused
+    // both nested scroll containers to animate at once and visibly jump.
+    LaunchedEffect(streaming.length, steps.size, searches, streamTruncated, followLiveTail) {
         if (followLiveTail) {
+            kotlinx.coroutines.delay(180)
             withFrameNanos { }
-            liveScroll.animateScrollTo(liveScroll.maxValue)
+            liveScroll.animateScrollTo(liveScroll.maxValue, animationSpec = tween(260))
         }
     }
     val shape = RoundedCornerShape(14.dp)
@@ -608,6 +613,7 @@ private fun LiveAnswer(streaming: String, steps: List<StepLog>, searches: Int, d
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DeveloperDiagnosticsBox(entries: List<DeveloperDiagnostic>, onFollowLatestChanged: (Boolean) -> Unit) {
     var verbatim by rememberSaveable { mutableStateOf(false) }
@@ -631,27 +637,45 @@ private fun DeveloperDiagnosticsBox(entries: List<DeveloperDiagnostic>, onFollow
     val diagnosticContentVersion = entries.sumOf { it.verbatim?.length ?: it.summary.length }
     LaunchedEffect(entries.size, diagnosticContentVersion, verbatim, followDiagnosticTail) {
         if (followDiagnosticTail) {
+            kotlinx.coroutines.delay(180)
             withFrameNanos { }
-            scroll.animateScrollTo(scroll.maxValue)
+            scroll.animateScrollTo(scroll.maxValue, animationSpec = tween(260))
         }
     }
     val context = LocalContext.current
+    var pendingExport by remember { mutableStateOf("") }
+    val saveDiagnostics = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val uri = result.data?.data
+        if (result.resultCode == android.app.Activity.RESULT_OK && uri != null) {
+            runCatching { context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(pendingExport) } }
+                .onSuccess { Toast.makeText(context, tr("Diagnostics file saved", "진단 파일 저장됨"), Toast.LENGTH_SHORT).show() }
+                .onFailure { Toast.makeText(context, tr("Could not save diagnostics file", "진단 파일을 저장할 수 없음"), Toast.LENGTH_SHORT).show() }
+        }
+    }
     val shape = RoundedCornerShape(10.dp)
     Column(
         Modifier.fillMaxWidth().clip(shape).background(pu.liveBg.copy(alpha = 0.88f)).border(1.dp, pu.liveBorder, shape)
             .copyOnLongPress { diagnosticCopyText(entries, verbatim) }.padding(9.dp),
     ) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             Text(
                 tr("Developer diagnostics · UI only", "개발자 진단 · 화면 전용"),
-                Modifier.weight(1f), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = pu.liveText,
+                Modifier.fillMaxWidth(), fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = pu.liveText,
             )
             DiagnosticModeButton(tr("Summary", "요약"), selected = !verbatim) { verbatim = false }
-            Spacer(Modifier.width(5.dp))
             DiagnosticModeButton(tr("Verbatim", "원문"), selected = verbatim) { verbatim = true }
-            Spacer(Modifier.width(5.dp))
             DiagnosticModeButton(tr("Copy log", "로그 복사"), selected = false) {
                 copyToClipboard(context, diagnosticCopyText(entries, verbatim))
+            }
+            DiagnosticModeButton(tr("Save file", "파일 저장"), selected = false) {
+                // Verbatim is intentional: this export preserves the complete trace, not only timing summaries.
+                pendingExport = "VERBATIM DIAGNOSTICS — may contain prompts, screen text, and tool arguments. Review before sharing.\n\n" +
+                    diagnosticCopyText(entries, true)
+                saveDiagnostics.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TITLE, "phoneuse-task-diagnostics-verbatim.txt")
+                })
             }
             if (!followDiagnosticTail) {
                 Spacer(Modifier.width(5.dp))
@@ -680,7 +704,7 @@ private fun DeveloperDiagnosticsBox(entries: List<DeveloperDiagnostic>, onFollow
                     verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     Text(diagnosticKindLabel(entry.kind), fontSize = 9.5.sp, fontWeight = FontWeight.Bold, color = pu.liveText)
-                    Text(line, fontSize = 10.5.sp, lineHeight = 14.sp, color = pu.text2, fontFamily = FontFamily.Monospace)
+                    Text(line, Modifier.fillMaxWidth(), fontSize = 10.5.sp, lineHeight = 14.sp, color = pu.text2, fontFamily = FontFamily.Monospace, softWrap = true)
                 }
             }
         }

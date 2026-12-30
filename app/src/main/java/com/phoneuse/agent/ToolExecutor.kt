@@ -19,12 +19,17 @@ import com.phoneuse.screen.TreeCompressor
 import com.phoneuse.screen.UiNode
 import com.phoneuse.screen.UiElement
 import com.phoneuse.screen.UiElementSource
+import com.phoneuse.service.PhoneUseAccessibilityService
+import com.phoneuse.app.AccessibilityFaultSnapshot
+import com.phoneuse.app.AccessibilityTestMode
+import com.phoneuse.shizuku.ShizukuAccessibilityRecovery
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import okhttp3.OkHttpClient
 import kotlinx.serialization.json.JsonPrimitive
 import android.graphics.BitmapFactory
 import kotlin.coroutines.resume
@@ -147,13 +152,19 @@ class ToolExecutor(
     /** A routine run's saved message: user_authorized then skips SEND only for exactly it (see [FixedSend]). */
     val fixedSend: FixedSend? = null,
     /** The app context, for modules that read the phone themselves (see [ToolDeps.context]); null in unit tests. */
-    appContext: android.content.Context? = null,
+    private val appContext: android.content.Context? = null,
+    /** The app's shared HTTP client for modules that make network requests. */
+    private val http: OkHttpClient? = null,
     /** Settings "AI 안전 검사": the acting model's inline risk declaration counts (see [RiskJudge]); false = keywords only. */
     private val inlineRisk: Boolean = false,
     /** Builds the run's tool modules; tests may add one (see [ToolRegistry] for adding a module for real). */
     registry: (ToolDeps) -> List<ToolModule> = ToolRegistry::modules,
     /** Settings "Screen control": false leaves the screen tools out of the offered list (see [ScreenGate]). */
     private val screenControl: Boolean = true,
+    /** Wait for the Accessibility service to reconnect after a monitor-triggered repair. */
+    private val accessibilityReconnectWaitMs: Long = 1_500L,
+    /** Recovery is opt-in; only start Shizuku repair when this setting was enabled for the run. */
+    private val shizukuRecoveryEnabled: Boolean = false,
 ) {
     /** Routes delete and payment approvals always; the setting optionally adds other risk categories. */
     private val confirming: UserGate = ConfirmPolicyGate(gate) { confirmSend }
@@ -247,7 +258,7 @@ class ToolExecutor(
         ToolDeps(
             device, gate, confirming, files, memory, phone, messaging, routines, connectors,
             runTainted = { runThirdParty }, historyTainted = historyTainted,
-            screen = if (screenControl) ScreenModule() else ScreenGate(ScreenModule()), context = appContext,
+            screen = if (screenControl) ScreenModule() else ScreenGate(ScreenModule()), context = appContext, http = http,
             userFixedSend = ::userFixedSend,
             userAskedCall = ::userAskedCall, userAskedAlarm = ::userAskedAlarm, userAskedTimer = ::userAskedTimer,
             userGaveContact = ::userGaveContact,
@@ -322,7 +333,11 @@ class ToolExecutor(
 
     suspend fun observe(): ToolResult {
         markThirdParty()
-        return screenResult("", refresh())
+        return try {
+            screenResult("", refresh())
+        } catch (e: ServiceUnavailableException) {
+            recoverAfterUnavailable(e)
+        }
     }
 
     /**
@@ -340,6 +355,59 @@ class ToolExecutor(
         } finally {
             helperCall = false
         }
+    }
+
+    /** Attempt the user's already-armed Shizuku recovery and verify it by reading a fresh screen. */
+    private suspend fun recoverAfterUnavailable(original: ServiceUnavailableException): ToolResult {
+        val connected = PhoneUseAccessibilityService.connected
+        val context = appContext
+        val recoveryDetail = if (shizukuRecoveryEnabled && AccessibilityTestMode.current.skipShizukuRecoveryCall) {
+            "TEST-SKIPPED: Shizuku recovery call omitted; normal reconnect wait retained."
+        } else if (shizukuRecoveryEnabled && context != null) {
+            val component = android.content.ComponentName(context, PhoneUseAccessibilityService::class.java)
+            runCatching {
+                ShizukuAccessibilityRecovery.recoverOnce(context, component)
+            }.getOrElse { "ERROR: ${it.javaClass.simpleName}: ${it.message.orEmpty()}" }
+        } else if (!shizukuRecoveryEnabled) {
+            "Recovery is not armed in OpenPhoneUse settings."
+        } else {
+            "App context is unavailable; recovery could not be started."
+        }
+
+        var fresh: CompressedScreen? = null
+        kotlinx.coroutines.withTimeoutOrNull(accessibilityReconnectWaitMs) {
+            while (fresh == null) {
+                if (connected.value) {
+                    fresh = try { refresh() } catch (_: ServiceUnavailableException) { null }
+                }
+                if (fresh == null) delay(200L)
+            }
+        }
+        val recoveredScreen = fresh
+        if (recoveredScreen != null) {
+            return screenResult(
+                "STOPPED: Accessibility recovered; the interrupted action was not replayed. Review this fresh screen before retrying.",
+                recoveredScreen,
+            )
+        }
+        val postWaitEvidence = if (shizukuRecoveryEnabled && !AccessibilityTestMode.current.skipShizukuRecoveryCall && context != null && ShizukuAccessibilityRecovery.hasPermission()) {
+            runCatching {
+                ShizukuAccessibilityRecovery.captureFailureEvidence(
+                    context,
+                    android.content.ComponentName(context, PhoneUseAccessibilityService::class.java),
+                )
+            }.getOrElse { "ERROR: ${it.javaClass.simpleName}:${it.message.orEmpty().take(160)}" }
+        } else "not-captured"
+        val cause = (recoveryDetail?.takeIf { it.startsWith("ERROR:") }
+            ?: if (shizukuRecoveryEnabled) "Shizuku recovery did not restore a usable Accessibility connection before timeout. $recoveryDetail"
+            else recoveryDetail) + " · postWaitEvidence={$postWaitEvidence}"
+        val faultSnapshot = context?.let { appContext ->
+            runCatching { AccessibilityFaultSnapshot.capture(appContext, shizukuRecoveryEnabled) }
+                .getOrElse { "snapshot-error=${it.javaClass.simpleName}:${it.message.orEmpty().take(160)}" }
+        } ?: "snapshot-unavailable=no-app-context"
+        throw ServiceUnavailableException(
+            "${cause ?: original.message ?: "Accessibility connection is unavailable."} · faultSnapshot={$faultSnapshot}",
+        )
     }
 
     private suspend fun executeInner(call: InputItem.FunctionCall, current: CompressedScreen?): ToolResult =
@@ -379,7 +447,14 @@ class ToolExecutor(
         } catch (e: StaleTarget) {
             screenResult("STOPPED: $STALE Nothing was done.", e.fresh)
         } catch (e: ServiceUnavailableException) {
-            throw e
+            when {
+                call.name in DEVICE_TOOLS -> recoverAfterUnavailable(e)
+                call.name == "list_apps" -> {
+                    recoverAfterUnavailable(e)
+                    dispatch(call, parseArgs(call.argumentsJson), null)
+                }
+                else -> throw e
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: ArgException) {
