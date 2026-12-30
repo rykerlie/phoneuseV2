@@ -99,6 +99,10 @@ build_one() {
   echo "=== Building $sec ($commit) -> com.phoneuse.rebuild.$(echo "$sec" | tr '[:upper:]' '[:lower:]') ==="
   git -C "$REPO_ROOT" archive "$commit" | tar -x -C "$work"
   patch_section "$work" "$sec"
+  # CI-only: some fork checkpoints pin the Gradle JVM to 1 GB, which R8 cannot
+  # finish in release mode. Raise the heap in this temporary copy only; app
+  # source is untouched.
+  sed -i 's/^org\.gradle\.jvmargs=.*/org.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8/' "$work/gradle.properties"
   (cd "$work" && ./gradlew assembleRelease --no-daemon --max-workers=1 --stacktrace)
   mkdir -p "$out"
   cp "$work/app/build/outputs/apk/release/app-release.apk" "$out/rebuild-$sec.apk"
