@@ -53,6 +53,9 @@ def ensure_buildconfig_import(path):
     open(p, "w").write("\n".join(lines))
 
 sub("app/build.gradle.kts", [
+    # Match the original release build: R8 minify + shrink stay ON. Only the
+    # signing key changes, because CI has no release keystore (debug key used).
+    (r'signingConfig = signingConfigs\.findByName\("release"\)', 'signingConfig = signingConfigs.getByName("debug")'),
     (r'applicationId = "com\.phoneuse"', f'applicationId = "{app_id}"'),
     (r'versionCode = \d+', f'versionCode = {100 + num}'),
     (r'versionName = "[^"]+"', f'versionName = "0.0.56-rebuild-s{num}"'),
@@ -96,9 +99,9 @@ build_one() {
   echo "=== Building $sec ($commit) -> com.phoneuse.rebuild.$(echo "$sec" | tr '[:upper:]' '[:lower:]') ==="
   git -C "$REPO_ROOT" archive "$commit" | tar -x -C "$work"
   patch_section "$work" "$sec"
-  (cd "$work" && ./gradlew assembleDebug --no-daemon --max-workers=1 --stacktrace)
+  (cd "$work" && ./gradlew assembleRelease --no-daemon --max-workers=1 --stacktrace)
   mkdir -p "$out"
-  cp "$work/app/build/outputs/apk/debug/app-debug.apk" "$out/rebuild-$sec.apk"
+  cp "$work/app/build/outputs/apk/release/app-release.apk" "$out/rebuild-$sec.apk"
   echo "WROTE $out/rebuild-$sec.apk (package com.phoneuse.rebuild.$(echo "$sec" | tr '[:upper:]' '[:lower:]'))"
 }
 
