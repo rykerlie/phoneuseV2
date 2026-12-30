@@ -111,6 +111,7 @@ jobs:
       - name: Build isolated side-by-side APK(s)
         shell: bash
         run: |
+          set +e
           set -o pipefail
           if [[ "${{ inputs.section }}" == 'all' ]]; then
             ./scripts/build-ab-apk.sh --all ab-apks 2>&1 | tee /tmp/ab-build.log
@@ -119,8 +120,10 @@ jobs:
           fi
           rc="${PIPESTATUS[0]}"
           if [[ "$rc" -ne 0 ]]; then
-            detail="$(awk '/^\* What went wrong:/{capture=1; next} capture && /^\* Try:/{exit} capture && /^BUILD FAILED/{exit} capture {print; if (++n == 20) exit}' /tmp/ab-build.log | tr '\n' ' ' | cut -c1-1500)"
-            [[ -n "$detail" ]] || detail="$(tail -n 25 /tmp/ab-build.log | tr '\n' ' ' | cut -c1-1500)"
+            detail="$(awk '/^\* What went wrong:/{capture=1; next} capture && /^\* Try:/{exit} capture && /^BUILD FAILED/{exit} capture {print; if (++n == 20) exit}' /tmp/ab-build.log | tr '\n' ' ' | cut -c1-1200)"
+            if [[ -z "$detail" ]]; then
+              detail="$(tail -n 20 /tmp/ab-build.log | tr '\n' ' ' | cut -c1-1200)"
+            fi
             printf '::error title=AB build failure (exit %s)::%s\n' "$rc" "$detail"
             exit "$rc"
           fi
@@ -129,12 +132,14 @@ jobs:
         if: failure()
         shell: bash
         run: |
+          set +e
           if [[ -f /tmp/ab-build.log ]]; then
-            echo '### Last lines of the A/B build log'
-            echo '```'
-            tail -n 40 /tmp/ab-build.log
-            echo '```'
+            echo "::error title=AB log tail::$(tail -n 12 /tmp/ab-build.log | tr '\n' ' ' | cut -c1-1200)"
+            echo "::error title=AB log head::$(head -n 25 /tmp/ab-build.log | tr '\n' ' ' | cut -c1-1200)"
+          else
+            echo "::error title=AB log missing::no /tmp/ab-build.log was produced"
           fi
+          exit 0
 
       - name: Verify package identity, ZIP integrity, and signature
         shell: bash
