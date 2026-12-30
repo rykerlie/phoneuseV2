@@ -4,7 +4,9 @@ import com.phoneuse.understand.UnderstandScheduler
 import com.phoneuse.understand.UnderstandText
 import com.phoneuse.i18n.tr
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.background
@@ -44,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.graphics.Color
 import com.phoneuse.app.ControlSpeed
@@ -83,6 +86,9 @@ import com.phoneuse.app.ReasoningEffort
 import com.phoneuse.app.ModelProviders
 import com.phoneuse.app.SettingsStore
 import com.phoneuse.app.ThemeMode
+import com.phoneuse.service.PhoneUseAccessibilityService
+import com.phoneuse.shizuku.ShizukuAccessibilityRecovery
+import rikka.shizuku.Shizuku
 import com.phoneuse.ui.chat.DeleteDialog
 import com.phoneuse.ui.chat.EFFORT_OPTIONS
 import com.phoneuse.ui.chat.FAST_MODE_LABEL
@@ -103,6 +109,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
@@ -179,7 +186,6 @@ fun SettingsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var permissions by remember { mutableStateOf(Permissions.check(context)) }
-    LaunchedEffect(resumeTick) { permissions = Permissions.check(context) }
     var themeDialog by remember { mutableStateOf(false) }
     var deleteAllDialog by remember { mutableStateOf(false) }
     var styleDialog by remember { mutableStateOf(false) }
@@ -209,6 +215,47 @@ fun SettingsScreen(
     val screenContent by settings.screenContent.collectAsState(ScreenContent.ALL)
     val secondAnswerer by settings.secondAnswerer.collectAsState(false)
     val secondAnswererPrompt by settings.secondAnswererPrompt.collectAsState(SettingsStore.DEFAULT_SECOND_ANSWERER_PROMPT)
+    val shizukuRecovery by settings.shizukuAccessibilityRecovery.collectAsState(false)
+    var accessibilityOn by remember { mutableStateOf(Permissions.status(context, PermissionKey.ACCESSIBILITY).granted) }
+    var shizukuRepairing by remember { mutableStateOf(false) }
+    var shizukuMessage by remember { mutableStateOf("") }
+    LaunchedEffect(resumeTick) {
+        permissions = Permissions.check(context)
+        accessibilityOn = Permissions.status(context, PermissionKey.ACCESSIBILITY).granted
+    }
+
+    suspend fun startAutomaticShizukuRecovery() {
+        if (!shizukuRecovery) return
+        if (!ShizukuAccessibilityRecovery.isRunning()) {
+            shizukuMessage = tr("Start Shizuku to enable automatic recovery.", "Start Shizuku to enable automatic recovery.")
+            return
+        }
+        if (!ShizukuAccessibilityRecovery.hasPermission()) {
+            ShizukuAccessibilityRecovery.requestPermission()
+            return
+        }
+        shizukuMessage = ShizukuAccessibilityRecovery.startMonitoring(
+            context, ComponentName(context, PhoneUseAccessibilityService::class.java),
+        ).let { if (it == "MONITORING") tr("Automatic recovery is active while Shizuku is running.", "Automatic recovery is active while Shizuku is running.") else it.removePrefix("ERROR: ") }
+    }
+
+    LaunchedEffect(resumeTick, shizukuRecovery) {
+        if (shizukuRecovery) startAutomaticShizukuRecovery()
+    }
+
+    DisposableEffect(context, scope, shizukuRecovery) {
+        val listener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+            if (requestCode == ShizukuAccessibilityRecovery.PERMISSION_REQUEST) {
+                if (grantResult == PackageManager.PERMISSION_GRANTED && shizukuRecovery) {
+                    scope.launch { startAutomaticShizukuRecovery() }
+                } else {
+                    shizukuMessage = tr("Shizuku permission was not granted. Nothing changed.", "Shizuku permission was not granted. Nothing changed.")
+                }
+            }
+        }
+        Shizuku.addRequestPermissionResultListener(listener)
+        onDispose { Shizuku.removeRequestPermissionResultListener(listener) }
+    }
 
     if (permissionsOpen) {
         BackHandler { permissionsOpen = false }
@@ -305,6 +352,36 @@ fun SettingsScreen(
                     sub = tr("Accessibility, files, notifications, location", "접근성, 파일, 알림, 위치"),
                     dot = if (missing == 0) c.success else c.accentText,
                 )
+                SwitchRow(
+                    tr("Shizuku Accessibility recovery", "Shizuku 접근성 복구"),
+                    tr("Optional automatic recovery. While enabled and Shizuku is running with permission, OpenPhoneUse is automatically added back if Android disables it. Turn this off before intentionally disabling Accessibility.", "Optional automatic recovery. While enabled and Shizuku is running with permission, OpenPhoneUse is automatically added back if Android disables it. Turn this off before intentionally disabling Accessibility."),
+                    shizukuRecovery,
+                ) { enabled ->
+                    if (enabled && !accessibilityOn) {
+                        shizukuMessage = tr("Turn on OpenPhoneUse in Android Accessibility settings first, then arm recovery.", "먼저 Android 접근성 설정에서 OpenPhoneUse를 켠 뒤 복구를 사용 설정해 주세요.")
+                        Permissions.open(context, PermissionKey.ACCESSIBILITY)
+                    } else {
+                        shizukuMessage = ""
+                        scope.launch {
+                            if (!enabled) ShizukuAccessibilityRecovery.stopMonitoring(context)
+                            settings.setShizukuAccessibilityRecovery(enabled)
+                        }
+                    }
+                }
+                if (shizukuRecovery && accessibilityOn) {
+                    Text(
+                        tr("Automatic recovery is active while Shizuku is running and authorized.", "Automatic recovery is active while Shizuku is running and authorized."),
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 9.dp),
+                        fontSize = 12.sp, lineHeight = 17.sp, color = c.textSub,
+                    )
+                }
+                if (shizukuMessage.isNotBlank()) {
+                    Text(
+                        shizukuMessage,
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                        fontSize = 12.sp, lineHeight = 17.sp, color = c.textSub,
+                    )
+                }
             }
 
             Section(tr("Phone control", "폰 조작"))
