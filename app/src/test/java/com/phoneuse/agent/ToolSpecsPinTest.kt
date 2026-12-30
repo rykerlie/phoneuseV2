@@ -95,7 +95,7 @@ class ToolSpecsPinTest {
     @Test fun screenControlOffHidesAndRejectsScreenActions() = runBlocking {
         val executor = ToolExecutor(device(), FakeUserGate(), screenControl = false)
         val forbidden = setOf(
-            "get_screen", "screenshot", "tap", "long_press", "type_text", "scroll", "swipe", "pinch",
+            "get_screen", "screenshot", "analyze_canvas", "tap_and_verify", "tap", "long_press", "type_text", "scroll", "swipe", "drag", "spread_tap", "zoom_in", "zoom_out", "pinch",
             "rotate", "two_finger_swipe", "press_key", "batch", "delegate", "open_app", "open_uri", "wait",
         )
         assertTrue(forbidden.intersect(executor.specs.map { it.name }.toSet()).isEmpty())
@@ -107,8 +107,8 @@ class ToolSpecsPinTest {
 
     @Test fun screenCaptureOffHidesAndRejectsScreenReads() = runBlocking {
         val executor = ToolExecutor(device(), FakeUserGate(), screenshots = false)
-        assertFalse(executor.specs.any { it.name == "get_screen" || it.name == "screenshot" })
-        for (name in listOf("get_screen", "screenshot")) {
+        assertFalse(executor.specs.any { it.name in setOf("get_screen", "screenshot", "analyze_canvas", "tap_and_verify") })
+        for (name in listOf("get_screen", "screenshot", "analyze_canvas", "tap_and_verify")) {
             val call = InputItem.FunctionCall("capture-off-$name", name, "{}")
             assertTrue(name, executor.execute(call, null).output.contains("screen capture is off"))
         }
@@ -122,13 +122,13 @@ class ToolSpecsPinTest {
 
     private companion object {
         val BARE_NAMES = listOf(
-            "tap", "long_press", "type_text", "scroll", "swipe", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "list_apps",
+            "analyze_canvas", "tap_and_verify", "tap", "long_press", "type_text", "scroll", "swipe", "drag", "spread_tap", "zoom_in", "zoom_out", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "list_apps",
             "screenshot", "wait", "batch", "delegate", "get_screen",
             "list_dir", "search_files", "file_info", "mkdir", "move_file", "move_files", "copy_file", "rename_file", "trash_files",
-            "ask_user", "hand_to_user", "open_route", "show_card", "finish", "update_plan",
+            "ask_user", "hand_to_user", "open_route", "show_card", "finish", "update_plan", "web_search", "read_document",
         )
         val FULL_NAMES = listOf(
-            "tap", "long_press", "type_text", "scroll", "swipe", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "list_apps",
+            "analyze_canvas", "tap_and_verify", "tap", "long_press", "type_text", "scroll", "swipe", "drag", "spread_tap", "zoom_in", "zoom_out", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "list_apps",
             "screenshot", "wait", "batch", "delegate", "get_screen",
             "list_dir", "search_files", "file_info", "mkdir", "move_file", "move_files", "copy_file", "rename_file", "trash_files",
             "ask_user", "hand_to_user",
@@ -139,9 +139,9 @@ class ToolSpecsPinTest {
             "notifications_recent", "dismiss_notifications", "sms_search", "send_sms",
             "update_plan",
             "flashlight", "set_volume", "media_control", "device_status", "recent_calls", "add_contact",
-            "mcp__notion__search",
+            "web_search", "read_document", "mcp__notion__search",
         )
-        const val BARE_HASH = "fb0622c7fc37c0ae14fe1c126ca8c622bd1c70c6f47f642f9a7414819c46322d"
-        const val FULL_HASH = "72215cea19dc914720c95eb6c01603ce2e79453ac5a1883908b47c723bef70d4"
+        const val BARE_HASH = "86b828af493de4c0d098bb2ab71d75f92d43951a26d2a4f21c3761a06dec37d1"
+        const val FULL_HASH = "646d4cb17cc4b3d4c4fe4551fee5b274569cbecd4de1f60055c8e6f8e5999192"
     }
 }

@@ -19,11 +19,18 @@ import com.phoneuse.screen.TreeCompressor
 import com.phoneuse.screen.UiNode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import com.google.mlkit.vision.common.InputImage
+import android.graphics.BitmapFactory
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlin.coroutines.resume
 import kotlin.math.hypot
+import kotlin.math.abs
 
 data class ToolResult(
     val output: String,
@@ -374,6 +381,8 @@ class ToolExecutor(
         override suspend fun run(name: String, args: JsonObject, context: ToolContext): ToolResult {
             val current = context.screen
             return when (name) {
+                "analyze_canvas" -> analyzeCanvas(args)
+                "tap_and_verify" -> tapAndVerify(args)
                 "list_apps" -> listApps(args.str("query"))
                 "screenshot" -> screenshotTool()
                 "get_screen" -> observe()
@@ -413,6 +422,7 @@ class ToolExecutor(
         live: CompressedScreen? = null,
     ): String? {
         actedOn = null
+        var verificationCounts: String? = null
         when (tool) {
             "tap", "long_press" -> {
                 val seen = need(screenOrNull)
@@ -461,16 +471,72 @@ class ToolExecutor(
                 }
                 if (!device.scroll(node, direction)) throw StepFail("$tool failed")
             }
+            "drag" -> {
+                val seen = need(screenOrNull)
+                val now = liveScreen(live)
+                val points = parsePoints(args, now)
+                points.forEach { (x, y) ->
+                    if (allowed(tool, pointTarget(x, y, now).index, now, args, x to y, swipe = true) == Gate.DENIED) return null
+                }
+                if (!device.dragPath(points, (args.int("duration_ms") ?: 500).toLong())) throw StepFail("$tool failed")
+            }
+            "spread_tap" -> {
+                val seen = need(screenOrNull)
+                val now = liveScreen(live)
+                val waypoints = parsePoints(args, now)
+                val count = args.int("count")?.also { if (it < 1 || it > 500) throw ArgException("count must be between 1 and 500") }
+                val taps = if (count == null) waypoints else distribute(waypoints, count)
+                val delayMs = (args.int("delay_ms") ?: 100).also { if (it < 0 || it > 10_000) throw ArgException("delay_ms must be between 0 and 10000") }
+                var valid = 0
+                var invalid = 0
+                taps.forEachIndexed { i, (x, y) ->
+                    if (allowed(tool, pointTarget(x, y, now).index, now, args, x to y) == Gate.DENIED) return null
+                    if (device.tap(x, y)) valid++ else invalid++
+                    if (i < taps.lastIndex && delayMs > 0) delay(delayMs.toLong())
+                }
+                if (args.bool("verify") == true) verificationCounts = "valid taps: $valid, invalid taps: $invalid"
+            }
+            "zoom_in", "zoom_out" -> {
+                need(screenOrNull)
+                val now = liveScreen(live)
+                val x = args.requireInt("x"); val y = args.requireInt("y")
+                if (x !in 0..now.displayWidth || y !in 0..now.displayHeight) throw ArgException("zoom center outside visible screen")
+                if (allowed(tool, pointTarget(x, y, now).index, now, args, x to y, swipe = true) == Gate.DENIED) return null
+                if (!device.pinch(x, y, tool == "zoom_in")) throw StepFail("$tool failed")
+            }
             "swipe" -> {
                 need(screenOrNull)
                 val duration = (args.int("duration_ms") ?: DEFAULT_SWIPE_MS).toLong()
-                val x1 = args.requireInt("x1")
-                val y1 = args.requireInt("y1")
-                val x2 = args.requireInt("x2")
-                val y2 = args.requireInt("y2")
-                // A swipe that barely moves lands as a tap and is judged like one; a real swipe may be a slider
-                // ("밀어서 결제"), so its start element and container are judged, never the text around it.
                 val now = liveScreen(live)
+                val x1: Int
+                val y1: Int
+                val x2: Int
+                val y2: Int
+                if (args["direction"] != null) {
+                    if (args["x1"] != null || args["y1"] != null || args["x2"] != null || args["y2"] != null) {
+                        throw ArgException("use either direction or x1/y1/x2/y2, not both")
+                    }
+                    val direction = args.requireStr("direction")
+                    if (direction !in DIRECTIONS) throw ArgException("direction must be one of $DIRECTIONS")
+                    if ((args["x"] == null) != (args["y"] == null)) throw ArgException("directional swipe needs both x and y, or neither")
+                    val startX = args.int("x") ?: now.displayWidth / 2
+                    val startY = args.int("y") ?: now.displayHeight / 2
+                    val distance = args.int("distance_px") ?: (minOf(now.displayWidth, now.displayHeight) / 3).coerceAtLeast(1)
+                    if (distance <= 0) throw ArgException("distance_px must be positive")
+                    val endX = when (direction) { "left" -> startX - distance; "right" -> startX + distance; else -> startX }
+                    val endY = when (direction) { "up" -> startY - distance; "down" -> startY + distance; else -> startY }
+                    if (startX !in 0..now.displayWidth || endX !in 0..now.displayWidth ||
+                        startY !in 0..now.displayHeight || endY !in 0..now.displayHeight
+                    ) throw ArgException("directional swipe goes outside the screen; choose a shorter distance or move its start point")
+                    x1 = startX; y1 = startY; x2 = endX; y2 = endY
+                } else {
+                    x1 = args.requireInt("x1")
+                    y1 = args.requireInt("y1")
+                    x2 = args.requireInt("x2")
+                    y2 = args.requireInt("y2")
+                }
+                // A swipe that barely moves lands as a tap and is judged like one; a real swipe may be a slider,
+                // so its start element and container are judged, never the text around it.
                 val asTap = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()) < TAP_SLOP_PX
                 if (allowed(tool, pointTarget(x1, y1, now).index, now, args, x1 to y1, swipe = !asTap) == Gate.DENIED) return null
                 if (!device.swipe(x1, y1, x2, y2, duration)) throw StepFail("$tool failed")
@@ -499,7 +565,35 @@ class ToolExecutor(
             "wait" -> delay(args.requireInt("ms").coerceIn(0, MAX_WAIT_MS).toLong())
             else -> throw StepFail("unknown tool $tool")
         }
-        return "OK"
+        return verificationCounts?.let { "OK\n$it" } ?: "OK"
+    }
+
+    private fun parsePoints(args: JsonObject, screen: CompressedScreen): List<Pair<Int, Int>> {
+        val raw = args["points"] as? JsonArray ?: throw ArgException("points must be an array")
+        val points = raw.map { item ->
+            val point = item as? JsonObject ?: throw ArgException("each point must contain x and y")
+            val x = point["x"]?.toString()?.trim('"')?.toIntOrNull() ?: throw ArgException("point x must be an integer")
+            val y = point["y"]?.toString()?.trim('"')?.toIntOrNull() ?: throw ArgException("point y must be an integer")
+            if (x !in 0..screen.displayWidth || y !in 0..screen.displayHeight) throw ArgException("point outside visible screen")
+            x to y
+        }
+        if (points.size < 2) throw ArgException("points must contain at least two waypoints")
+        return points
+    }
+
+    private fun distribute(points: List<Pair<Int, Int>>, count: Int): List<Pair<Int, Int>> {
+        val lengths = points.zipWithNext { a, b -> hypot((b.first-a.first).toDouble(), (b.second-a.second).toDouble()) }
+        val total = lengths.sum()
+        if (total == 0.0) return List(count) { points.first() }
+        return (0 until count).map { i ->
+            val distance = if (count == 1) total / 2 else total * i / (count - 1)
+            var remaining = distance
+            var segment = 0
+            while (segment < lengths.lastIndex && remaining > lengths[segment]) { remaining -= lengths[segment]; segment++ }
+            val fraction = if (lengths[segment] == 0.0) 0.0 else (remaining / lengths[segment]).coerceIn(0.0, 1.0)
+            val a = points[segment]; val b = points[segment + 1]
+            ( (a.first + (b.first-a.first)*fraction).toInt() to (a.second + (b.second-a.second)*fraction).toInt() )
+        }
     }
 
     private fun checkGestureTarget(args: JsonObject?) {
@@ -979,6 +1073,154 @@ class ToolExecutor(
         return ToolResult(apps.joinToString("\n") { "${it.label} (${it.packageName})" }, null, null, null)
     }
 
+    private data class OcrItem(val text: String, val bounds: Bounds)
+
+    private suspend fun recognizeText(image: ByteArray, screen: CompressedScreen): List<OcrItem> =
+        suspendCancellableCoroutine { continuation ->
+            val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            val bitmap = BitmapFactory.decodeByteArray(image, 0, image.size)
+            if (bitmap == null) {
+                if (continuation.isActive) continuation.resume(emptyList())
+                recognizer.close()
+                return@suspendCancellableCoroutine
+            }
+            val input = InputImage.fromBitmap(bitmap, 0)
+            recognizer.process(input)
+                .addOnSuccessListener { result ->
+                    if (continuation.isActive) continuation.resume(result.textBlocks.flatMap { block ->
+                        block.lines.mapNotNull { line -> line.boundingBox?.takeUnless { it.isEmpty }?.let { OcrItem(line.text, Bounds(it.left, it.top, it.right, it.bottom)) } }
+                    })
+                    recognizer.close()
+                }
+                .addOnFailureListener {
+                    if (continuation.isActive) continuation.resume(emptyList())
+                    recognizer.close()
+                }
+        }
+
+    private suspend fun analyzeCanvas(args: JsonObject): ToolResult {
+        if (!screenshots) return error("analyze_canvas needs screenshots enabled in Settings; use get_screen for text-only view")
+        val screen = requireVisible(readNow(), freshCapture = true)
+        val (visible, image) = checkedScreen(screen, Capture.PLAIN)
+        val ocr = image?.let { recognizeText(it, visible) }.orEmpty()
+        val objects = visible.elements.entries.mapNotNull { (index, node) ->
+            val b = node.bounds.clippedTo(visible.displayWidth, visible.displayHeight)
+            if (b.isEmpty) return@mapNotNull null
+            val label = node.className?.substringAfterLast('.')?.takeIf { it.isNotBlank() } ?: "visible UI element"
+            val text = visible.fullLabels[index]?.takeIf { it.isNotBlank() }
+            "{\"bbox\":[${b.left.toDouble()/visible.displayWidth},${b.top.toDouble()/visible.displayHeight},${b.right.toDouble()/visible.displayWidth},${b.bottom.toDouble()/visible.displayHeight}]," +
+                "\"label\":${JsonPrimitive(label)},\"text\":${text?.let { JsonPrimitive(it).toString() } ?: "null"}}"
+        }
+        val ocrObjects = ocr.map { item ->
+            val b = item.bounds.clippedTo(visible.displayWidth, visible.displayHeight)
+            "{\"bbox\":[${b.left.toDouble()/visible.displayWidth},${b.top.toDouble()/visible.displayHeight},${b.right.toDouble()/visible.displayWidth},${b.bottom.toDouble()/visible.displayHeight}],\"label\":\"recognized text\",\"text\":${JsonPrimitive(item.text)}}"
+        }
+        val body = "{\"screen_width\":${visible.displayWidth},\"screen_height\":${visible.displayHeight},\"objects\":[${(objects + ocrObjects).joinToString(",")}] }"
+        val query = args.str("query")
+        val prefix = if (query.isNullOrBlank()) body else "$body\nquery: $query (answer from the attached current screenshot only; use generic visual descriptions, no domain-specific labels)"
+        return ToolResult(prefix, visible, image, null)
+    }
+
+    /** Generic pixel-change check. This intentionally detects change, not semantic object classes. */
+    private fun imageRegionChanged(before: ByteArray?, after: ByteArray?, region: Bounds, width: Int, height: Int): Boolean {
+        if (before == null || after == null) return false
+        val a = BitmapFactory.decodeByteArray(before, 0, before.size) ?: return false
+        val b = BitmapFactory.decodeByteArray(after, 0, after.size) ?: run { a.recycle(); return false }
+        try {
+            if (a.width != b.width || a.height != b.height) return true
+            val left = (region.left.toLong() * a.width / width).toInt().coerceIn(0, a.width - 1)
+            val right = (region.right.toLong() * a.width / width).toInt().coerceIn(left + 1, a.width)
+            val top = (region.top.toLong() * a.height / height).toInt().coerceIn(0, a.height - 1)
+            val bottom = (region.bottom.toLong() * a.height / height).toInt().coerceIn(top + 1, a.height)
+            var changed = 0
+            var checked = 0
+            val stepX = ((right - left) / 48).coerceAtLeast(1)
+            val stepY = ((bottom - top) / 48).coerceAtLeast(1)
+            var y = top
+            while (y < bottom) {
+                var x = left
+                while (x < right) {
+                    val ca = a.getPixel(x, y); val cb = b.getPixel(x, y)
+                    val delta = abs(android.graphics.Color.red(ca)-android.graphics.Color.red(cb)) +
+                        abs(android.graphics.Color.green(ca)-android.graphics.Color.green(cb)) +
+                        abs(android.graphics.Color.blue(ca)-android.graphics.Color.blue(cb))
+                    if (delta > 48) changed++
+                    checked++
+                    x += stepX
+                }
+                y += stepY
+            }
+            return checked > 0 && changed.toDouble() / checked >= 0.06
+        } finally {
+            a.recycle(); b.recycle()
+        }
+    }
+
+    private suspend fun tapAndVerify(args: JsonObject): ToolResult {
+        if (!screenshots) return error("tap_and_verify needs screenshots enabled in Settings")
+        val target = args["target"] as? JsonObject ?: throw ArgException("target must be an object with x/y or bbox")
+        val screen = requireVisible(readNow(), freshCapture = true)
+        val (beforeScreen, beforeImage) = checkedScreen(screen, Capture.PLAIN)
+        val beforeOcr = beforeImage?.let { recognizeText(it, beforeScreen) }.orEmpty()
+        val beforeTexts = (beforeScreen.fullLabels.values.filter { it.isNotBlank() } + beforeOcr.map { it.text }).distinct()
+        val expected = args.requireStr("expect")
+        val retry = (args.int("retry") ?: 3).also { if (it !in 0..10) throw ArgException("retry must be between 0 and 10") }
+        val delayMs = (args.int("delay_ms") ?: 500).also { if (it !in 0..10_000) throw ArgException("delay_ms must be between 0 and 10000") }
+        if (target["bbox"] != null && (target["x"] != null || target["y"] != null)) throw ArgException("target must be either x/y or bbox, not both")
+        val bbox = (target["bbox"] as? JsonArray)?.let { arr ->
+            if (arr.size != 4) throw ArgException("bbox must contain four normalized coordinates")
+            val nums = arr.map { it.toString().trim('"').toDoubleOrNull() ?: throw ArgException("bbox coordinates must be numbers") }
+            if (nums.any { it !in 0.0..1.0 } || nums[0] >= nums[2] || nums[1] >= nums[3]) throw ArgException("bbox must be normalized [x1,y1,x2,y2]")
+            Bounds((nums[0]*screen.displayWidth).toInt(), (nums[1]*screen.displayHeight).toInt(), (nums[2]*screen.displayWidth).toInt(), (nums[3]*screen.displayHeight).toInt())
+        }
+        val point = if (bbox != null) bbox.centerX to bbox.centerY else {
+            val x = target["x"]?.toString()?.trim('"')?.toIntOrNull() ?: throw ArgException("target needs x/y or bbox")
+            val y = target["y"]?.toString()?.trim('"')?.toIntOrNull() ?: throw ArgException("target needs x/y or bbox")
+            if (x !in 0 until screen.displayWidth || y !in 0 until screen.displayHeight) throw ArgException("target point outside visible screen")
+            x to y
+        }
+        val region = bbox ?: Bounds(point.first-24, point.second-24, point.first+25, point.second+25).clippedTo(screen.displayWidth, screen.displayHeight)
+        if (allowed("tap_and_verify", pointTarget(point.first, point.second, screen).index, screen, args, point) == Gate.DENIED) return cancelled()
+        val offsets = listOf(0 to 0, 8 to 0, -8 to 0, 0 to 8, 0 to -8, 8 to 8, -8 to 8, 8 to -8, -8 to -8, 16 to 0, -16 to 0)
+        var attempts = 0
+        var afterScreen = beforeScreen
+        var afterImage: ByteArray? = beforeImage
+        var afterOcrFinal: List<OcrItem> = beforeOcr
+        var afterOcrComputed = false
+        var success = false
+        val total = retry + 1
+        if (expected != "screen_changed" && expected != "object_disappeared" && expected != "text_decreased" && !expected.startsWith("new_text_appeared:")) {
+            throw ArgException("expect must be screen_changed, object_disappeared, text_decreased, or new_text_appeared:<text>")
+        }
+        for (i in 0 until total) {
+            val dxdy = offsets[i.coerceAtMost(offsets.lastIndex)]
+            val x = (point.first + dxdy.first).coerceIn(0, screen.displayWidth - 1)
+            val y = (point.second + dxdy.second).coerceIn(0, screen.displayHeight - 1)
+            if (!device.tap(x, y)) { attempts++; continue }
+            attempts++
+            if (delayMs > 0) delay(delayMs.toLong())
+            val fresh = requireVisible(readNow(), freshCapture = true)
+            val capture = checkedScreen(fresh, Capture.PLAIN)
+            afterScreen = capture.first
+            afterImage = capture.second
+            afterOcrComputed = expected != "screen_changed"
+            afterOcrFinal = if (afterOcrComputed) afterImage?.let { recognizeText(it, afterScreen) }.orEmpty() else emptyList()
+            val afterTextsNow = (afterScreen.fullLabels.values.filter { it.isNotBlank() } + afterOcrFinal.map { it.text }).distinct()
+            success = when {
+                expected == "screen_changed" -> imageRegionChanged(beforeImage, afterImage, Bounds(0, 0, screen.displayWidth, screen.displayHeight), screen.displayWidth, screen.displayHeight)
+                expected == "object_disappeared" -> imageRegionChanged(beforeImage, afterImage, region, screen.displayWidth, screen.displayHeight)
+                expected == "text_decreased" -> afterTextsNow.sumOf { it.count { c -> !c.isWhitespace() } } < beforeTexts.sumOf { it.count { c -> !c.isWhitespace() } }
+                expected.startsWith("new_text_appeared:") -> expected.substringAfter(':').trim().let { it.isNotEmpty() && afterTextsNow.any { t -> t.contains(it, ignoreCase = true) && beforeTexts.none { old -> old.contains(it, ignoreCase = true) } } }
+                else -> false
+            }
+            if (success) break
+        }
+        if (!afterOcrComputed && afterImage != null) afterOcrFinal = recognizeText(afterImage!!, afterScreen)
+        val afterTexts = (afterScreen.fullLabels.values.filter { it.isNotBlank() } + afterOcrFinal.map { it.text }).distinct()
+        val output = "{\"success\":$success,\"attempts\":$attempts,\"before_texts\":[${beforeTexts.joinToString(",") { JsonPrimitive(it).toString() }}],\"after_texts\":[${afterTexts.joinToString(",") { JsonPrimitive(it).toString() }}]}"
+        return ToolResult(output, afterScreen, afterImage, null)
+    }
+
     private suspend fun screenshotTool(): ToolResult {
         if (!screenshots) return error("screenshots are off in settings (text only); use get_screen")
         val (screen, shot) = checkedScreen(readNow(), Capture.PLAIN)
@@ -1287,15 +1529,15 @@ class ToolExecutor(
         )
         private const val STALE = "the screen changed since you read it, so element numbers are stale; choose again on the screen below."
         private val TWO_FINGER_TOOLS = setOf("rotate", "two_finger_swipe")
-        private val COORDINATE_GESTURES = setOf("swipe", "pinch") + TWO_FINGER_TOOLS
-        private val SCREEN_TOOLS = setOf("tap", "long_press", "type_text", "scroll", "batch") + COORDINATE_GESTURES
+        private val COORDINATE_GESTURES = setOf("swipe", "pinch", "zoom_in", "zoom_out", "drag", "spread_tap", "tap_and_verify") + TWO_FINGER_TOOLS
+        private val SCREEN_TOOLS = setOf("tap", "long_press", "type_text", "scroll", "batch", "analyze_canvas", "tap_and_verify") + COORDINATE_GESTURES
         /** Tools that act on or read the phone screen; their results carry deviceTool=true. */
         val DEVICE_TOOLS: Set<String> = setOf(
-            "tap", "long_press", "type_text", "scroll", "swipe", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "batch",
-            "get_screen", "screenshot", "wait", "open_route",
+            "tap", "long_press", "type_text", "scroll", "swipe", "pinch", "zoom_in", "zoom_out", "drag", "spread_tap", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "batch",
+            "get_screen", "screenshot", "analyze_canvas", "tap_and_verify", "wait", "open_route",
         )
         /** Screen capture is disabled in the Text-only mode, so model tool calls cannot request a fresh screen. */
-        private val SCREEN_CAPTURE_TOOLS = setOf("get_screen", "screenshot")
+        private val SCREEN_CAPTURE_TOOLS = setOf("get_screen", "screenshot", "analyze_canvas", "tap_and_verify")
         /** Screen control is a strict deny-by-default gate for every screen module tool except list_apps. */
         private val SCREEN_CONTROL_TOOLS: Set<String> = DEVICE_TOOLS + setOf("delegate")
         /** How long a batch step's target label may take to appear, and how often the screen is re-read. */
@@ -1321,7 +1563,7 @@ class ToolExecutor(
         private fun squash(t: String) = t.lowercase().replace(Regex("\\s+"), "")
 
         private val BATCH_TOOLS = setOf(
-            "tap", "long_press", "type_text", "scroll", "swipe", "pinch", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "wait",
+            "tap", "long_press", "type_text", "scroll", "swipe", "pinch", "zoom_in", "zoom_out", "drag", "spread_tap", "rotate", "two_finger_swipe", "press_key", "open_app", "open_uri", "wait",
         )
     }
 }

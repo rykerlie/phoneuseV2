@@ -16,13 +16,13 @@ private val index = prop("integer", "Element number shown as [n] on the screen."
 private val coordX = prop("integer", "X pixel coordinate.")
 private val coordY = prop("integer", "Y pixel coordinate.")
 
-private val direction = enumProp("Scroll direction.", listOf("up", "down", "left", "right"))
+private val direction = enumProp("Direction of movement.", listOf("up", "down", "left", "right"))
 
 private val batchActions = buildJsonObject {
     put("type", "array")
     put(
         "description",
-        "Steps run in order. Allowed tools: tap, long_press, type_text, scroll, swipe, pinch, rotate, two_finger_swipe, press_key, " +
+        "Steps run in order. Allowed tools: tap, long_press, type_text, scroll, swipe, drag, spread_tap, pinch, zoom_in, zoom_out, rotate, two_finger_swipe, press_key, " +
             "open_app, open_uri, wait. Use rotate or two_finger_swipe only as the first step, with coordinates and no args.target. " +
             "A step that names an element uses args.index (on the screen you saw) or " +
             "args.target, the element's visible label (button text, tab name, field hint). target works on screens " +
@@ -46,6 +46,21 @@ private val batchActions = buildJsonObject {
 
 internal object ScreenToolSpecs {
     val all: List<ToolSpec> = listOf(
+        ToolSpec(
+            "analyze_canvas",
+            "Capture the current screen and return generic visual/UI objects only, with normalized bounding boxes, generic descriptions, and text found. Never infer game-specific entities or hardcode semantics. The screenshot is attached for vision analysis; if query is given, answer only about this screenshot. Return {screen_width, screen_height, objects:[{bbox:[x1,y1,x2,y2],label,text}]}.",
+            schema(props = mapOf("query" to prop("string", "Optional free-text question about the current screenshot."))),
+        ),
+        ToolSpec(
+            "tap_and_verify",
+            "Tap a point (x/y in display pixels) or bbox (normalized 0–1), compare screenshot and generic OCR/accessibility text before/after, and retry with small offsets up to retry times. expect: screen_changed, object_disappeared, text_decreased, or new_text_appeared:<text>. Reports success, attempts and before_texts/after_texts; caller determines meaning. For object_disappeared, success means a generic pixel change in the target region, not semantic object recognition; caller interprets the difference.",
+            schema(required = listOf("target", "expect"), props = mapOf(
+                "target" to obj("x" to coordX, "y" to coordY, "bbox" to arr(prop("number", "Normalized coordinate from 0 to 1."), "Normalized [x1,y1,x2,y2] bounds.")),
+                "expect" to prop("string", "screen_changed | object_disappeared | text_decreased | new_text_appeared:<text>"),
+                "retry" to prop("integer", "Maximum retries after initial attempt (default 3)."),
+                "delay_ms" to prop("integer", "Wait after each tap before checking (default 500)."),
+            ) + RiskJudge.PROPS),
+        ),
         ToolSpec(
             "tap",
             "Tap an element by index, or a point by x and y. Set user_authorized only if the user explicitly asked for this send/post action.",
@@ -81,16 +96,50 @@ internal object ScreenToolSpecs {
         ),
         ToolSpec(
             "swipe",
-            "Swipe between two points. Start away from the screen edges: an edge start is the system back/home " +
-                "gesture, so starts near an edge are moved inward. Prefer scroll for lists.",
+            "Swipe between two points, or swipe a game/canvas in a direction. For a directional swipe use direction " +
+                "(up/down/left/right), optionally x/y for the start point and distance_px; defaults to the screen center " +
+                "and one third of the shorter screen side. Otherwise provide all x1/y1/x2/y2 coordinates. Start away " +
+                "from screen edges to avoid system back/home gestures. Prefer scroll for lists.",
             schema(
-                required = listOf("x1", "y1", "x2", "y2"),
                 props = mapOf(
                     "x1" to coordX, "y1" to coordY,
                     "x2" to coordX, "y2" to coordY,
+                    "direction" to direction,
+                    "x" to prop("integer", "Optional starting X for a directional swipe; defaults to screen center."),
+                    "y" to prop("integer", "Optional starting Y for a directional swipe; defaults to screen center."),
+                    "distance_px" to prop("integer", "Directional swipe length in pixels (default one third of the shorter screen side)."),
                     "duration_ms" to prop("integer", "Swipe duration in milliseconds (default 300)."),
                 ) + RiskJudge.PROPS,
             ),
+        ),
+        ToolSpec(
+            "drag",
+            "Drag once along a continuous path of points in order. count is ignored; this always performs one touch down, move along the path, then lift.",
+            schema(required = listOf("points"), props = mapOf(
+                "points" to arr(obj("x" to coordX, "y" to coordY, required = listOf("x", "y")), "Ordered path waypoints."),
+                "count" to prop("integer", "Ignored; drag always happens once."),
+                "duration_ms" to prop("integer", "Gesture duration in milliseconds (default 500)."),
+            ) + RiskJudge.PROPS),
+        ),
+        ToolSpec(
+            "spread_tap",
+            "Tap along a polyline. With count, distribute that many taps evenly across its full length; without count, tap each waypoint once. delay_ms separates taps. Reports valid/invalid tap counts when verify is true.",
+            schema(required = listOf("points"), props = mapOf(
+                "points" to arr(obj("x" to coordX, "y" to coordY, required = listOf("x", "y")), "Ordered path waypoints."),
+                "count" to prop("integer", "Optional total number of taps distributed evenly along the full path."),
+                "delay_ms" to prop("integer", "Milliseconds between taps (default 100)."),
+                "verify" to prop("boolean", "Report counts of successful and failed tap dispatches."),
+            ) + RiskJudge.PROPS),
+        ),
+        ToolSpec(
+            "zoom_in",
+            "Zoom in with two fingers moving apart in opposite directions, centered at x,y.",
+            schema(required = listOf("x", "y"), props = mapOf("x" to coordX, "y" to coordY) + RiskJudge.PROPS),
+        ),
+        ToolSpec(
+            "zoom_out",
+            "Zoom out with two fingers moving toward the middle from opposite directions, centered at x,y.",
+            schema(required = listOf("x", "y"), props = mapOf("x" to coordX, "y" to coordY) + RiskJudge.PROPS),
         ),
         ToolSpec(
             "pinch",
