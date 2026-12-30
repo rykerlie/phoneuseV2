@@ -16,21 +16,52 @@ Unique `applicationId` + debug signing means Android treats each one as a **sepa
 
 ## Prerequisites
 
-- Android Studio with SDK platform 36/37 + build-tools (or `ANDROID_HOME` set and `sdkmanager` installed), JDK 21.
-- `adb` available and USB debugging enabled on the phone.
-- Enough disk space (~11 debug builds).
+- GitHub Actions on this repository (`.github/workflows/build-apk.yml`, adapted from Pocket's workflow).
+- `gh` CLI authenticated, `adb` available and USB debugging enabled on the phone.
+- Optionally the `DEBUG_KEYSTORE_BASE64` repository secret (base64 of `~/.android/debug.keystore`, same format as Pocket). **Not required** for side-by-side builds: without it Gradle auto-generates a debug key, and each APK's unique `applicationId` still prevents updating `com.phoneuse`. To set it: `gh secret set DEBUG_KEYSTORE_BASE64 < debug.keystore.b64`.
 
-## 1. Build your first test APK (S0 = literal upstream v0.0.10)
+## 1. Build on GitHub Actions (recommended)
+
+The workflow is named `Build Android APK` and takes a `section` input (`S0`..`S10` or `all`). Build S0 first:
+
+```bash
+gh workflow run "Build Android APK" --ref arena/2463e1d3-phoneusev2 -f section=S0
+```
+
+Wait for the run, then download the artifact:
+
+```bash
+gh run list --workflow "Build Android APK" --limit 1
+gh run download <run-id>      # gives ab-apks/rebuild-S0.apk (or all 11 with -f section=all)
+```
+
+Build all 11 checkpoints in one run:
+
+```bash
+gh workflow run "Build Android APK" --ref arena/2463e1d3-phoneusev2 -f section=all
+```
+
+The workflow checks out full git history (`fetch-depth: 0`), sets up Java 21 + Android SDK, builds each section in an isolated temp directory with `scripts/build-ab-apk.sh`, verifies via `aapt`/`apksigner` that every APK's package is `com.phoneuse.rebuild.sN` (and **fails** if anything is `com.phoneuse`), and uploads the APKs as an artifact. It never uploads to a GitHub release and never touches `com.phoneuse`.
+
+### One-time setup on this new repository
+
+GitHub only lists dispatchable workflows from the **default branch** (`main`), so copy the workflow there once, then dispatch with `--ref`:
+
+```bash
+gh api repos/rykerlie/phoneuseV2/contents/.github/workflows/build-apk.yml \
+  -f message='Add side-by-side A/B APK build workflow' \
+  -f content="$(base64 -w0 .github/workflows/build-apk.yml)" \
+  -f branch=main
+gh workflow run "Build Android APK" --ref arena/2463e1d3-phoneusev2 -f section=S0
+```
+
+## 1b. Build locally instead (optional)
+
+With Android Studio / JDK 21 + Android SDK locally:
 
 ```bash
 cd /home/user/phoneuseV2
-./scripts/build-ab-apk.sh S0
-```
-
-Or build all 11 at once:
-
-```bash
-./scripts/build-ab-apk.sh --all
+./scripts/build-ab-apk.sh S0        # or --all for all 11
 ```
 
 ## 2. Verify the package identity before installing (optional but recommended)
