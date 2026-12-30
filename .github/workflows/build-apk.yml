@@ -28,7 +28,7 @@ on:
         type: boolean
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -179,6 +179,30 @@ jobs:
               exit 1
             fi
             echo "| \`$(basename "$APK")\` | \`$PACKAGE\` | $VERSION ($VERSION_CODE) | $LABEL | \`${CERT:0:16}…\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Publish APKs to a pre-release (direct download links)
+        if: success()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="ab-${{ inputs.section }}-run${{ github.run_id }}"
+          shopt -s nullglob
+          apks=(ab-apks/rebuild-*.apk)
+          if ((${#apks[@]} == 0)); then
+            echo "::error::No APKs to publish"
+            exit 1
+          fi
+          gh release create "$tag" "${apks[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --title "A/B test APKs (${{ inputs.section }}, run ${{ github.run_id }})" \
+            --notes "Side-by-side test builds. Package ids are com.phoneuse.rebuild.sN and do not replace com.phoneuse."
+          for apk in "${apks[@]}"; do
+            echo "::notice title=APK link::https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$(basename "$apk")"
           done
 
       - name: Upload APK artifacts
