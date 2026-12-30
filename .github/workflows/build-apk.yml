@@ -1,0 +1,136 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      section:
+        description: 'Section to build (S0 = literal upstream v0.0.10, S10 = exact Pocket fork)'
+        required: true
+        default: 'S0'
+        type: choice
+        options:
+          - 'all'
+          - 'S0'
+          - 'S1'
+          - 'S2'
+          - 'S3'
+          - 'S4'
+          - 'S5'
+          - 'S6'
+          - 'S7'
+          - 'S8'
+          - 'S9'
+          - 'S10'
+      run_unit_tests:
+        description: 'Run the fork unit-test subset on the current checkout'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out source (full history for section checkpoints)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Restore stable debug signing key (optional)
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          if [[ -n "$DEBUG_KEYSTORE_BASE64" ]]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/debug.keystore"
+            chmod 600 "$HOME/.android/debug.keystore"
+            echo 'Restored DEBUG_KEYSTORE_BASE64.'
+          else
+            echo 'DEBUG_KEYSTORE_BASE64 is not configured; Gradle will auto-generate a debug keystore.'
+            echo 'This is safe for side-by-side test builds because every APK uses a unique applicationId.'
+          fi
+
+      - name: Run unit tests (optional)
+        if: ${{ inputs.run_unit_tests }}
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew testDebugUnitTest \
+            --tests 'com.phoneuse.chat.ChatExportTest' \
+            --tests 'com.phoneuse.agent.AgentLoopTest.developerTraceTimesModelRequestsAndToolsWithoutAddingTraceToModelInput' \
+            --tests 'com.phoneuse.agent.AgentPromptTest' \
+            --tests 'com.phoneuse.ui.chat.DeveloperDiagnosticsTest' \
+            --tests 'com.phoneuse.agent.StepTimingsTest' \
+            --tests 'com.phoneuse.agent.ToolSpecsPinTest' \
+            --tests 'com.phoneuse.agent.ToolExecutorTest.textOnlyScreenReadOmitsOurOwnForegroundUiAndImage' \
+            --tests 'com.phoneuse.screen.TransientUiMessagesTest' \
+            --tests 'com.phoneuse.shizuku.AccessibilityRuntimeHealthTest' \
+            --tests 'com.phoneuse.agent.ToolExecutorTest.textOnlyNoEffectFeedbackIncludesTransientToastText' \
+            --tests 'com.phoneuse.agent.ToolExecutorTest.directionalSwipeWorksOnGamesAndCanvasScreens' \
+            --tests 'com.phoneuse.agent.ToolExecutorTest.directionalSwipeRejectsImpossibleEndpoints' \
+            --tests 'com.phoneuse.app.ShizukuAccessibilityRecoverySettingsTest' \
+            --tests 'com.phoneuse.app.AgentEventReducerTest' \
+            --no-daemon --max-workers=1 --stacktrace
+
+      - name: Build isolated side-by-side APK(s)
+        shell: bash
+        run: |
+          if [[ "${{ inputs.section }}" == 'all' ]]; then
+            ./scripts/build-ab-apk.sh --all ab-apks
+          else
+            ./scripts/build-ab-apk.sh "${{ inputs.section }}" ab-apks
+          fi
+
+      - name: Verify package identity, ZIP integrity, and signature
+        shell: bash
+        run: |
+          AAPT="$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          {
+            echo '## Side-by-side test APKs'
+            echo ''
+            echo '| APK | applicationId | version | label | signer SHA-256 |'
+            echo '|---|---|---|---|---|'
+          } >> "$GITHUB_STEP_SUMMARY"
+          shopt -s nullglob
+          for APK in ab-apks/rebuild-*.apk; do
+            test -s "$APK"
+            BADGING="$("$AAPT" dump badging "$APK")"
+            PACKAGE="$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+            VERSION_CODE="$(printf '%s\n' "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")"
+            VERSION="$(printf '%s\n' "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
+            LABEL="$(printf '%s\n' "$BADGING" | sed -n "s/^application-label:'\([^']*\)'.*/\1/p" | head -n 1)"
+            unzip -tq "$APK" >/dev/null
+            CERT="$("$APKSIGNER" verify --print-certs "$APK" 2>&1 | sed -nE 's/.*certificate SHA-256 digest:[[:space:]]*([[:xdigit:]:]+).*/\1/p' | head -n1 | tr '[:upper:]' '[:lower:]' | tr -d ':')"
+            echo "::notice title=APK checks::file=$(basename "$APK"); package=$PACKAGE; versionCode=$VERSION_CODE; versionName=$VERSION; label=$LABEL; signer SHA-256=$CERT"
+            # Hard safety check: these builds must NEVER be installable as an update to com.phoneuse.
+            if [[ "$PACKAGE" != com.phoneuse.rebuild.s* ]]; then
+              echo "::error title=Unsafe package id::$PACKAGE in $APK"
+              exit 1
+            fi
+            echo "| \`$(basename "$APK")\` | \`$PACKAGE\` | $VERSION ($VERSION_CODE) | $LABEL | \`${CERT:0:16}…\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Upload APK artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rebuild-apks-${{ inputs.section }}
+          path: ab-apks/rebuild-*.apk
+          if-no-files-found: error
+          retention-days: 14
